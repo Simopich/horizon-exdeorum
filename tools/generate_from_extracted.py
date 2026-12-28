@@ -346,7 +346,7 @@ def main() -> int:
     )
     for tex_p in (src / "assets/exdeorum/textures").rglob("*.png"):
         rel = tex_p.relative_to(src / "assets/exdeorum/textures").with_suffix("").as_posix()
-        if rel in needed_textures or rel.startswith(("item/", "block/witch_water", "block/mechanical_", "block/porcelain_", "block/unfired_", "block/stone_barrel", "block/dust", "block/crushed_", "block/compressed_", "block/end_cake", "block/infested_leaves", "block/string_mesh", "block/flint_mesh", "block/iron_mesh", "block/golden_mesh", "block/diamond_mesh", "block/netherite_mesh")):
+        if rel in needed_textures or rel.startswith(("item/", "block/witch_water", "block/mechanical_", "block/porcelain_", "block/unfired_", "block/compost_", "block/stone_barrel", "block/dust", "block/crushed_", "block/compressed_", "block/end_cake", "block/infested_leaves", "block/string_mesh", "block/flint_mesh", "block/iron_mesh", "block/golden_mesh", "block/diamond_mesh", "block/netherite_mesh")):
             if not BAD_WOOD_RE.search(rel):
                 dst_t = assets_dst / "textures" / f"{rel}.png"
                 dst_t.parent.mkdir(parents=True, exist_ok=True)

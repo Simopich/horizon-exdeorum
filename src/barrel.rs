@@ -590,11 +590,24 @@ impl BlockEntityPart for BarrelPart {
 
         // 2. Fluid box strictly inside `[2..14, 1..14, 2..14]`.
         if fluid_amt > 0 && fluid_code != FLUID_EMPTY {
+            let progress = (Self::nbt_i32(nbt, NBT_PROGRESS) as f32 / 1000.0).clamp(0.0, 1.0);
             let render_fluid = match fluid_code {
                 FLUID_LAVA => "minecraft:lava",
                 _ => "minecraft:water",
             };
             let argb = match fluid_code {
+                FLUID_WATER if progress > 0.0 => {
+                    let target = Self::nbt_i32(nbt, NBT_COLOR) as u32;
+                    let (tr, tg, tb) = if target != 0 {
+                        (((target >> 16) & 0xFF) as f32, ((target >> 8) & 0xFF) as f32, (target & 0xFF) as f32)
+                    } else {
+                        (107.0, 43.0, 140.0)
+                    };
+                    let r = (63.0 + (tr - 63.0) * progress).round().clamp(0.0, 255.0) as u32;
+                    let g = (118.0 + (tg - 118.0) * progress).round().clamp(0.0, 255.0) as u32;
+                    let b = (228.0 + (tb - 228.0) * progress).round().clamp(0.0, 255.0) as u32;
+                    0xFF00_0000 | (r << 16) | (g << 8) | b
+                }
                 FLUID_WATER => 0xFF3F_76E4,
                 FLUID_WITCH_WATER => 0xFF6B_2B8C,
                 _ => 0xFFFF_FFFF,
@@ -618,23 +631,47 @@ impl BlockEntityPart for BarrelPart {
                 );
             }
         }
-        // 3. Composting mass inside barrel.
+        // 3. Composting mass inside barrel (`BarrelRenderer.java` 1:1 parity):
+        //    renders tinted `exdeorum:block/compost_dirt` rising as compost fills 0..1000
+        //    and smoothly lerps from the blended compost RGB toward dirt `(238, 169, 109)`.
         else if compost > 0 {
             let y_top = barrel_fill_y_top(compost);
-            let h = (y_top - BARREL_FLUID_BOTTOM).max(0.03);
-            let block_id = if compost >= BARREL_MAX_CAPACITY {
-                "minecraft:dirt"
+            let progress = (Self::nbt_i32(nbt, NBT_PROGRESS) as f32 / 1000.0).clamp(0.0, 1.0);
+            let packed = Self::nbt_i32(nbt, NBT_COLOR) as u32;
+            let (base_r, base_g, base_b) = if packed != 0 {
+                (
+                    ((packed >> 16) & 0xFF) as f32,
+                    ((packed >> 8) & 0xFF) as f32,
+                    (packed & 0xFF) as f32,
+                )
             } else {
-                "minecraft:coarse_dirt"
+                (78.0, 122.0, 46.0)
             };
-            if let Some(bkey) = host.block_key(block_id) {
-                event.draw.push();
-                event
-                    .draw
-                    .translate([INNER_MIN_XZ, BARREL_FLUID_BOTTOM, INNER_MIN_XZ]);
-                event.draw.scale([INNER_SIZE_XZ, h, INNER_SIZE_XZ]);
-                let _ = event.draw.block(bkey, &[]);
-                event.draw.pop();
+            let r = (base_r + (238.0 - base_r) * progress).round().clamp(0.0, 255.0) as u32;
+            let g = (base_g + (169.0 - base_g) * progress).round().clamp(0.0, 255.0) as u32;
+            let b = (base_b + (109.0 - base_b) * progress).round().clamp(0.0, 255.0) as u32;
+            let tint = (r << 16) | (g << 8) | b;
+            let x0 = INNER_MIN_XZ;
+            let x1 = INNER_MAX_XZ;
+            let z0 = INNER_MIN_XZ;
+            let z1 = INNER_MAX_XZ;
+            let drawn = event.draw.quad(
+                "exdeorum:block/compost_dirt",
+                [[x0, y_top, z0], [x0, y_top, z1], [x1, y_top, z1], [x1, y_top, z0]],
+                [2.0, 2.0, 14.0, 14.0],
+                tint,
+            );
+            if !drawn {
+                let h = (y_top - BARREL_FLUID_BOTTOM).max(0.03);
+                if let Some(bkey) = host.block_key("minecraft:coarse_dirt") {
+                    event.draw.push();
+                    event
+                        .draw
+                        .translate([INNER_MIN_XZ, BARREL_FLUID_BOTTOM, INNER_MIN_XZ]);
+                    event.draw.scale([INNER_SIZE_XZ, h, INNER_SIZE_XZ]);
+                    let _ = event.draw.block(bkey, &[]);
+                    event.draw.pop();
+                }
             }
         }
 
