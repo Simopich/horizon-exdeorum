@@ -18,11 +18,12 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::{OnceLock, RwLock};
 
 use mod_api::{
-    Block, BlockDropsEvent, BlockShapes, BlockUpdateFlags, BlocksEvent, Config, ConfigKind,
-    ConfigLoadingEvent, ConfigReloadingEvent, Flow, FluidModel, Hooks, HostSide, Identifier,
-    InteractionResult, Item, ItemDrop, ItemKey, ItemStack, ItemsEvent, LevelHost, ModContainer,
-    ModEnergyBuffer, PlayerBreakSpeedEvent, PlayerDestroyedBlockEvent, RegisterConfigsEvent,
-    RegisterFluidModelsEvent, Registrar, RegistrationContext, ServerHost, SoundSource,
+    ActiveEffect, Block, BlockDropsEvent, BlockShapes, BlockUpdateFlags, BlocksEvent, Compound,
+    Config, ConfigKind, ConfigLoadingEvent, ConfigReloadingEvent, EntityTickListenedEvent,
+    EntityTickPostEvent, Flow, FluidModel, Hooks, HostSide, Identifier, InteractionResult, Item,
+    ItemDrop, ItemKey, ItemStack, ItemsEvent, LevelHost, ModContainer, ModEnergyBuffer,
+    ModFluidTanks, PlayerBreakSpeedEvent, PlayerDestroyedBlockEvent, RegisterConfigsEvent,
+    RegisterFluidModelsEvent, Registrar, RegistrationContext, ServerHost, SoundSource, Tag,
     UseItemOnBlockEvent,
 };
 
@@ -111,6 +112,20 @@ impl Hooks for ExDeorum {
         let barrel_refs: Vec<&str> = barrel_ids.iter().map(String::as_str).collect();
         let barrel_be = r.block_entity_type("barrel").blocks(&barrel_refs).build();
         let _ = r.block_entity_part(&barrel_be, BarrelPart);
+        for bid in &barrel_ids {
+            let bkey = r.block_key(bid);
+            let mut tanks = ModFluidTanks::default();
+            tanks.tanks = vec![1000];
+            tanks.faces = [vec![0], vec![0], vec![0], vec![0], vec![0], vec![0]];
+            tanks.inputs = vec![0];
+            tanks.outputs = vec![0];
+            tanks.filters = vec![vec![
+                "minecraft:water".to_owned(),
+                "minecraft:lava".to_owned(),
+                "exdeorum:witch_water".to_owned(),
+            ]];
+            r.block_fluids(&bkey, tanks);
+        }
 
         let crucible_refs: Vec<&str> = crucible_ids.iter().map(String::as_str).collect();
         let crucible_be = r
@@ -118,6 +133,21 @@ impl Hooks for ExDeorum {
             .blocks(&crucible_refs)
             .build();
         let _ = r.block_entity_part(&crucible_be, CruciblePart);
+        for cid in &crucible_ids {
+            let ckey = r.block_key(cid);
+            let allowed = if cid == "exdeorum:porcelain_crucible" {
+                vec!["minecraft:lava".to_owned()]
+            } else {
+                vec!["minecraft:water".to_owned()]
+            };
+            let mut tanks = ModFluidTanks::default();
+            tanks.tanks = vec![4000];
+            tanks.faces = [vec![0], vec![0], vec![0], vec![0], vec![0], vec![0]];
+            tanks.inputs = vec![0];
+            tanks.outputs = vec![0];
+            tanks.filters = vec![allowed];
+            r.block_fluids(&ckey, tanks);
+        }
 
         let infested_be = r
             .block_entity_type("infested_leaves")
@@ -187,8 +217,11 @@ impl Hooks for ExDeorum {
             },
         );
 
-        let end_cake_key = r.block_key("exdeorum:end_cake");
-        r.block_part(end_cake_key, EndCakePart);
+        let end_cake_be = r
+            .block_entity_type("end_cake")
+            .blocks(&["exdeorum:end_cake"])
+            .build();
+        let _ = r.block_entity_part(&end_cake_be, EndCakePart);
 
         // Pre-cache item keys for zero-host-call lookups inside `block_drops`.
         let mut by_key = HashMap::new();
@@ -610,14 +643,83 @@ impl Hooks for ExDeorum {
             return Flow::Cancel;
         }
 
-        // 3. Watering cans emit splash particles & advance crop growth.
-        if watering_can_capacity(&hid).is_some() {
+        // 3. Watering cans: refill from water/barrel, or water & accelerate crops in radius.
+        if let Some(cap) = watering_can_capacity(&hid) {
+            let is_infinite = cap == u32::MAX;
+            let is_water_source = bid == "minecraft:water";
+            if is_water_source {
+                if !is_infinite
+                    && let Some(slot) = player.selected_slot(sh)
+                {
+                    let mut filled = held;
+                    filled.set_damage(0);
+                    let _ = player.set_inventory_slot(sh, slot as u32, Some(filled));
+                }
+                level.play_sound(sh, "minecraft:item.bucket.fill", at, SoundSource::Blocks, 0.8, 1.2);
+                *event.cancellation_result = InteractionResult::Success;
+                return Flow::Cancel;
+            }
+
+            if !is_infinite && held.damage() >= cap {
+                level.play_sound(sh, "minecraft:block.note_block.bass", at, SoundSource::Blocks, 0.5, 0.8);
+                *event.cancellation_result = InteractionResult::Success;
+                return Flow::Cancel;
+            }
+
             let radius = watering_can_radius(&hid);
             for dx in -radius..=radius {
                 for dz in -radius..=radius {
                     let p = [pos[0] + dx, pos[1], pos[2] + dz];
                     level.level_event(sh, 2011, p, 8);
+                    // Also nudge crop/sapling block above or at `p` by setting moisture or ticking.
+                    for check_y in [pos[1], pos[1] + 1] {
+                        let cp = [pos[0] + dx, check_y, pos[2] + dz];
+                        if let Some(blk) = level.block(sh, cp) {
+                            let cbid = blk.id(sh);
+                            if cbid == "minecraft:farmland" {
+                                if let Some(nst) =
+                                    sh.block_state_id("minecraft:farmland[moisture=7]")
+                                {
+                                    let _ =
+                                        level.set_block(sh, cp, nst, BlockUpdateFlags::CLIENTS);
+                                }
+                            } else if matches!(
+                                cbid.as_str(),
+                                "minecraft:wheat"
+                                    | "minecraft:carrots"
+                                    | "minecraft:potatoes"
+                                    | "minecraft:beetroots"
+                            ) && let Some(st) = level.block_state(sh, cp)
+                            {
+                                let max_age = if cbid == "minecraft:beetroots" { 3 } else { 7 };
+                                let age = (0..=max_age)
+                                    .find(|a| {
+                                        sh.block_state_id(&format!("{cbid}[age={a}]")) == Some(st)
+                                    })
+                                    .unwrap_or(0);
+                                if age < max_age {
+                                    let spec = format!("{cbid}[age={}]", age + 1);
+                                    if let Some(nst) = sh.block_state_id(&spec) {
+                                        let _ = level.set_block(
+                                            sh,
+                                            cp,
+                                            nst,
+                                            BlockUpdateFlags::CLIENTS,
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
+            }
+            if !is_infinite
+                && player.game_mode(sh) != Some(mod_api::GameMode::Creative)
+                && let Some(slot) = player.selected_slot(sh)
+            {
+                let mut worn = held;
+                worn.set_damage((worn.damage() + 1).min(cap));
+                let _ = player.set_inventory_slot(sh, slot as u32, Some(worn));
             }
             level.play_sound(sh, "minecraft:weather.rain", at, SoundSource::Blocks, 0.5, 1.3);
             *event.cancellation_result = InteractionResult::Success;
@@ -625,6 +727,95 @@ impl Hooks for ExDeorum {
         }
 
         Flow::Continue
+    }
+
+    fn entity_tick_listened(
+        &self,
+        _host: &mut dyn ServerHost,
+        event: &mut EntityTickListenedEvent,
+    ) {
+        event.listened = true;
+    }
+
+    fn entity_tick_post(&self, host: &mut dyn ServerHost, event: &mut EntityTickPostEvent<'_>) {
+        let Some(level) = host.level(event.dimension) else {
+            return;
+        };
+        let Some(ent) = host.entity(event.entity) else {
+            return;
+        };
+        let Some(pos_f) = ent.position(host) else {
+            return;
+        };
+        let block_pos = [
+            pos_f[0].floor() as i32,
+            pos_f[1].floor() as i32,
+            pos_f[2].floor() as i32,
+        ];
+        let Some(blk) = level.block(host, block_pos) else {
+            return;
+        };
+        if blk.id(host) != "exdeorum:witch_water" {
+            return;
+        }
+
+        let kind = event.kind;
+        // Player effects matching Ex Deorum: Blindness + Slowness while immersed in witch water.
+        if kind == "minecraft:player" {
+            let game_time = level.game_time(host).unwrap_or(0);
+            if game_time % 20 == 0
+                && let Some(living) = host.living(ent)
+            {
+                for eff_id in ["minecraft:blindness", "minecraft:slowness"] {
+                    if let Some(ek) = host.effect_key(eff_id) {
+                        let eff = ActiveEffect::new(ek, 120, 0, false, true, true);
+                        let _ = living.add_effect(host, &eff);
+                    }
+                }
+            }
+            return;
+        }
+
+        // Classic Ex Deorum mob transformations inside witch water.
+        let (target_kind, extra_nbt): (&str, Option<(&str, Tag)>) = match kind {
+            "minecraft:squid" | "minecraft:glow_squid" => ("minecraft:ghast", None),
+            "minecraft:skeleton" => ("minecraft:wither_skeleton", None),
+            "minecraft:creeper" => ("minecraft:creeper", Some(("powered", Tag::Byte(1)))),
+            "minecraft:villager" => ("minecraft:witch", None),
+            "minecraft:spider" => ("minecraft:cave_spider", None),
+            "minecraft:pig" => ("minecraft:zombified_piglin", None),
+            "minecraft:cow" => ("minecraft:mooshroom", None),
+            "minecraft:slime" => ("minecraft:magma_cube", None),
+            "minecraft:rabbit" => ("minecraft:rabbit", Some(("RabbitType", Tag::Int(99)))),
+            _ => return,
+        };
+
+        // Avoid re-converting an already-powered creeper or killer rabbit every tick.
+        if kind == target_kind
+            && let Some((k, ref expected)) = extra_nbt
+            && let Some(nbt) = ent.nbt(host)
+            && nbt.get(&k.into()) == Some(expected)
+        {
+            return;
+        }
+
+        let mut summon_nbt = Compound::new();
+        if let Some((k, v)) = extra_nbt {
+            summon_nbt.insert(k.into(), v);
+        }
+        let dim = event.dimension.to_owned();
+        if host.summon(&dim, target_kind, pos_f, summon_nbt).is_some() {
+            let _ = ent.discard(host);
+            level.play_sound(
+                host,
+                "minecraft:entity.witch.celebrate",
+                pos_f,
+                SoundSource::Hostile,
+                0.7,
+                0.9,
+            );
+            level.level_event(host, 2003, block_pos, 0);
+        }
     }
 
     fn register_configs(&self, _host: HostSide, event: &mut RegisterConfigsEvent<'_>) {

@@ -5,9 +5,9 @@ use mod_api::{
     BlockEntityTickEvent, BlockEntityTickPostEvent, BlockEntityTicksEvent,
     BlockEntityUpdateTagEvent, BlockPart, BlockUpdateFlags, ClientHost, Compound, Direction,
     ENERGY, Flow, GameMode, Host, HostTransaction, ITEMS, InteractionResult, ItemDisplayContext,
-    ItemKey, ItemStack, LevelHost, MenuQuickMoveEvent, Screen, ScreenDrawEvent, ScreenEvent,
-    ScreenTooltipEvent, ServerHost, SoundSource, Tag, UseItemOnEvent, UseWithoutItemEvent,
-    move_resources,
+    ItemKey, ItemStack, LevelHost, MenuButtonEvent, MenuQuickMoveEvent, Screen, ScreenClickEvent,
+    ScreenDrawEvent, ScreenEvent, ScreenTooltipEvent, ServerHost, SoundSource, Tag,
+    UseItemOnEvent, UseWithoutItemEvent, move_resources,
 };
 
 use crate::catalog::{is_compressed_hammer_id, is_hammer_id, is_mesh_id};
@@ -27,6 +27,30 @@ const DATA_MAX_PROGRESS: usize = 3;
 const DATA_REDSTONE_MODE: usize = 4;
 const DATA_EXPORT_READY: usize = 5;
 const DATA_LEN: usize = 6;
+const BTN_REDSTONE_MODE: i32 = 0;
+
+fn redstone_mode_label(mode: i32) -> (&'static str, &'static str, u32) {
+    match mode {
+        1 => ("HI", "High (requires signal)", 0xFFC6_2828),
+        2 => ("LO", "Low (runs without signal)", 0xFFEF_6C00),
+        _ => ("IGN", "Ignore (always on)", 0xFF2E_7D32),
+    }
+}
+
+fn draw_redstone_button(event: &mut ScreenDrawEvent<'_>, bx: f32, by: f32, bw: f32, bh: f32) {
+    let mode = event.data.get(DATA_REDSTONE_MODE).copied().unwrap_or(0);
+    let (short, _, color) = redstone_mode_label(mode);
+    event.draw.fill([bx, by, bw, bh], 0xFF37_3737);
+    event.draw.fill([bx + 1.0, by + 1.0, bw - 2.0, bh - 2.0], color);
+    event.draw.text(short, [bx + 3.0, by + 2.0], 0xFFFF_FFFF, false);
+}
+
+fn cycle_redstone_mode(entity: &mut mod_api::ModBlockEntityView<'_>, _host: &mut dyn ServerHost) {
+    if entity.data.len() < DATA_LEN {
+        entity.data.resize(DATA_LEN, 0);
+    }
+    entity.data[DATA_REDSTONE_MODE] = (entity.data[DATA_REDSTONE_MODE] + 1) % 3;
+}
 
 const NBT_PROGRESS: &str = "ex_progress";
 const NBT_SPREAD_TIMER: &str = "ex_spread_timer";
@@ -390,6 +414,21 @@ impl BlockEntityPart for MechanicalHammerPart {
                 .draw
                 .fill([ox + 80.0, oy + 37.0, pw, 12.0], 0xFF4C_AF50);
         }
+        draw_redstone_button(event, ox + 144.0, oy + 4.0, 26.0, 12.0);
+    }
+
+    fn screen_click(&self, _host: &dyn ClientHost, event: &mut ScreenClickEvent<'_>) -> Option<i32> {
+        let [mx, my] = event.at;
+        if (144.0..=170.0).contains(&mx) && (4.0..=16.0).contains(&my) {
+            return Some(BTN_REDSTONE_MODE);
+        }
+        None
+    }
+
+    fn menu_button(&self, host: &mut dyn ServerHost, event: &mut MenuButtonEvent<'_>) {
+        if event.context.id == BTN_REDSTONE_MODE {
+            cycle_redstone_mode(&mut event.entity, host);
+        }
     }
 
     fn screen_tooltip(&self, _host: &dyn ClientHost, event: &mut ScreenTooltipEvent<'_>) {
@@ -408,6 +447,11 @@ impl BlockEntityPart for MechanicalHammerPart {
                 .max(1);
             let pct = (p as f32 / mp as f32 * 100.0).clamp(0.0, 100.0);
             event.lines.push(format!("Progress: {pct:.0}%"));
+        } else if (144.0..=170.0).contains(&mx) && (4.0..=16.0).contains(&my) {
+            let mode = event.data.get(DATA_REDSTONE_MODE).copied().unwrap_or(0);
+            let (_, desc, _) = redstone_mode_label(mode);
+            event.lines.push(format!("Redstone: {desc}"));
+            event.lines.push("Click to cycle".to_owned());
         }
     }
 
@@ -652,6 +696,21 @@ impl BlockEntityPart for MechanicalSievePart {
                 .draw
                 .fill([ox + 50.0, oy + 41.0, pw, 10.0], 0xFF4C_AF50);
         }
+        draw_redstone_button(event, ox + 46.0, oy + 58.0, 26.0, 12.0);
+    }
+
+    fn screen_click(&self, _host: &dyn ClientHost, event: &mut ScreenClickEvent<'_>) -> Option<i32> {
+        let [mx, my] = event.at;
+        if (46.0..=72.0).contains(&mx) && (58.0..=70.0).contains(&my) {
+            return Some(BTN_REDSTONE_MODE);
+        }
+        None
+    }
+
+    fn menu_button(&self, host: &mut dyn ServerHost, event: &mut MenuButtonEvent<'_>) {
+        if event.context.id == BTN_REDSTONE_MODE {
+            cycle_redstone_mode(&mut event.entity, host);
+        }
     }
 
     fn screen_tooltip(&self, _host: &dyn ClientHost, event: &mut ScreenTooltipEvent<'_>) {
@@ -663,6 +722,11 @@ impl BlockEntityPart for MechanicalSievePart {
         } else if (49.0..=69.0).contains(&mx) && (40.0..=52.0).contains(&my) {
             let p = event.data.get(DATA_PROGRESS).copied().unwrap_or(0);
             event.lines.push(format!("Progress: {}%", (p / 10).clamp(0, 100)));
+        } else if (46.0..=72.0).contains(&mx) && (58.0..=70.0).contains(&my) {
+            let mode = event.data.get(DATA_REDSTONE_MODE).copied().unwrap_or(0);
+            let (_, desc, _) = redstone_mode_label(mode);
+            event.lines.push(format!("Redstone: {desc}"));
+            event.lines.push("Click to cycle".to_owned());
         }
     }
 
@@ -800,7 +864,52 @@ impl BlockEntityPart for InfestedLeavesPart {
 // End Cake (eat to teleport to End; refill slices with Eyes of Ender)
 // ===========================================================================
 
+const NBT_BITES: &str = "ex_bites";
+const END_CAKE_MAX_BITES: i32 = 6;
+
 pub struct EndCakePart;
+
+#[mod_api::horizon_part]
+impl BlockEntityPart for EndCakePart {
+    fn block_entity_update_tag(&self, event: &mut BlockEntityUpdateTagEvent<'_>) -> Option<Compound> {
+        let mut tag = Compound::new();
+        let bites = match event.entity.nbt.get(&NBT_BITES.into()) {
+            Some(Tag::Int(n)) => (*n).clamp(0, END_CAKE_MAX_BITES),
+            _ => 0,
+        };
+        tag.insert(NBT_BITES.into(), Tag::Int(bites));
+        Some(tag)
+    }
+
+    fn block_entity_submit(
+        &self,
+        _host: &dyn ClientHost,
+        event: &mut BlockEntitySubmitEvent<'_>,
+    ) {
+        let bites = match event.entity.nbt.get(&NBT_BITES.into()) {
+            Some(Tag::Int(n)) => (*n).clamp(0, END_CAKE_MAX_BITES),
+            _ => 0,
+        };
+        if bites <= 0 {
+            event.draw.keep();
+            return;
+        }
+        // Dark void cutout overlay proportional to eaten slices (0..6) on the cake top.
+        let frac = bites as f32 / END_CAKE_MAX_BITES as f32;
+        let x0 = 0.0625_f32;
+        let x1 = x0 + (0.875_f32 * frac);
+        let z0 = 0.0625_f32;
+        let z1 = 0.9375_f32;
+        let y = 0.502_f32;
+        event.draw.quad(
+            "minecraft:block/obsidian",
+            [[x0, y, z0], [x0, y, z1], [x1, y, z1], [x1, y, z0]],
+            [0.0, 0.0, 16.0 * frac, 16.0],
+            0x202020,
+        );
+        event.draw.keep();
+    }
+}
 
 #[mod_api::horizon_part]
 impl BlockPart for EndCakePart {
@@ -833,7 +942,24 @@ impl EndCakePart {
         let is_creative = player.game_mode(host) == Some(GameMode::Creative);
         let at = [pos[0] as f64 + 0.5, pos[1] as f64 + 0.5, pos[2] as f64 + 0.5];
 
+        let mut bites = 0_i32;
+        if let Some(be) = host.block_entity(level, pos)
+            && let Some(nbt) = be.data(host)
+            && let Some(Tag::Int(n)) = nbt.get(&NBT_BITES.into())
+        {
+            bites = (*n).clamp(0, END_CAKE_MAX_BITES);
+        }
+
         if held_id.as_deref() == Some("minecraft:ender_eye") {
+            if bites <= 0 {
+                return Some(InteractionResult::Pass);
+            }
+            if let Some(be) = host.block_entity(level, pos) {
+                let mut nbt = be.data(host).unwrap_or_default();
+                nbt.insert(NBT_BITES.into(), Tag::Int(bites - 1));
+                let _ = be.replace_data(host, nbt);
+                host.block_entity_sync(pos);
+            }
             level.play_sound(
                 host,
                 "minecraft:entity.enderman.teleport",
@@ -849,6 +975,25 @@ impl EndCakePart {
                 let _ = player.set_inventory_slot(host, slot as u32, hs.shrink(1));
             }
             return Some(InteractionResult::Success);
+        }
+
+        if bites >= END_CAKE_MAX_BITES {
+            level.play_sound(
+                host,
+                "minecraft:block.note_block.bass",
+                at,
+                SoundSource::Blocks,
+                0.6,
+                0.7,
+            );
+            return Some(InteractionResult::Success);
+        }
+
+        if let Some(be) = host.block_entity(level, pos) {
+            let mut nbt = be.data(host).unwrap_or_default();
+            nbt.insert(NBT_BITES.into(), Tag::Int((bites + 1).min(END_CAKE_MAX_BITES)));
+            let _ = be.replace_data(host, nbt);
+            host.block_entity_sync(pos);
         }
 
         level.play_sound(
