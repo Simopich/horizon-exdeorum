@@ -691,6 +691,7 @@ impl BlockEntityPart for InfestedLeavesPart {
     }
 
     fn block_entity_tick(&self, host: &mut dyn ServerHost, event: &mut BlockEntityTickEvent<'_>) {
+        let pos = event.pos;
         let progress = match event.entity.nbt.get(&NBT_PROGRESS.into()) {
             Some(Tag::Int(n)) => (*n).max(0) as u16,
             _ => 0,
@@ -701,6 +702,10 @@ impl BlockEntityPart for InfestedLeavesPart {
                 .entity
                 .nbt
                 .insert(NBT_PROGRESS.into(), Tag::Int(i32::from(next_p)));
+            // Sync smoothly to clients so neighboring leaves visibly whiten as infestation grows.
+            if progress == 0 || next_p == INFESTED_MAX_PROGRESS || next_p.is_multiple_of(800) {
+                host.block_entity_sync(pos);
+            }
         }
         if next_p >= INFESTED_SPREAD_THRESHOLD {
             let timer = match event.entity.nbt.get(&NBT_SPREAD_TIMER.into()) {
@@ -712,7 +717,6 @@ impl BlockEntityPart for InfestedLeavesPart {
                     .entity
                     .nbt
                     .insert(NBT_SPREAD_TIMER.into(), Tag::Int(0));
-                let pos = event.pos;
                 let dim = host.dimension();
                 if let Some(level) = host.level(dim) {
                     let mut rng = Rng::new(
@@ -732,6 +736,7 @@ impl BlockEntityPart for InfestedLeavesPart {
                             && let Some(inf_state) = host.block_state_default(inf_key)
                         {
                             let _ = level.set_block(host, tpos, inf_state, BlockUpdateFlags::CLIENTS);
+                            host.block_entity_sync(tpos);
                         }
                     }
                 }
@@ -743,6 +748,41 @@ impl BlockEntityPart for InfestedLeavesPart {
             }
         }
         let _ = REDSTONE_IGNORE;
+    }
+
+    fn block_entity_submit(
+        &self,
+        _host: &dyn ClientHost,
+        event: &mut BlockEntitySubmitEvent<'_>,
+    ) {
+        let progress = match event.entity.nbt.get(&NBT_PROGRESS.into()) {
+            Some(Tag::Int(n)) => (*n).max(0) as f32,
+            _ => 0.0,
+        };
+        let frac = (progress / f32::from(INFESTED_MAX_PROGRESS)).clamp(0.0, 1.0);
+        // Lerp leaf green (0x5D8A38) -> pure silk white (0xFFFFFF) as infestation progresses.
+        let r = (0x5D as f32 + (0xFF as f32 - 0x5D as f32) * frac).round().clamp(0.0, 255.0) as u32;
+        let g = (0x8A as f32 + (0xFF as f32 - 0x8A as f32) * frac).round().clamp(0.0, 255.0) as u32;
+        let b = (0x38 as f32 + (0xFF as f32 - 0x38 as f32) * frac).round().clamp(0.0, 255.0) as u32;
+        let tint = (r << 16) | (g << 8) | b;
+
+        let lo = -0.002_f32;
+        let hi = 1.002_f32;
+        let sprite = "minecraft:block/oak_leaves";
+        let uv = [0.0, 0.0, 16.0, 16.0];
+        // Top (+Y)
+        event.draw.quad(sprite, [[lo, hi, lo], [lo, hi, hi], [hi, hi, hi], [hi, hi, lo]], uv, tint);
+        // Bottom (-Y)
+        event.draw.quad(sprite, [[lo, lo, hi], [lo, lo, lo], [hi, lo, lo], [hi, lo, hi]], uv, tint);
+        // North (-Z)
+        event.draw.quad(sprite, [[hi, hi, lo], [hi, lo, lo], [lo, lo, lo], [lo, hi, lo]], uv, tint);
+        // South (+Z)
+        event.draw.quad(sprite, [[lo, hi, hi], [lo, lo, hi], [hi, lo, hi], [hi, hi, hi]], uv, tint);
+        // West (-X)
+        event.draw.quad(sprite, [[lo, hi, lo], [lo, lo, lo], [lo, lo, hi], [lo, hi, hi]], uv, tint);
+        // East (+X)
+        event.draw.quad(sprite, [[hi, hi, hi], [hi, lo, hi], [hi, lo, lo], [hi, hi, lo]], uv, tint);
+        event.draw.keep();
     }
 
     fn block_entity_update_tag(&self, event: &mut BlockEntityUpdateTagEvent<'_>) -> Option<Compound> {
@@ -820,6 +860,42 @@ impl EndCakePart {
             1.0,
         );
         level.level_event(host, 2003, pos, 0);
+
+        // Build vanilla 5x5 obsidian End spawn platform if the End dimension is loaded,
+        // because `teleport_to_level` does not generate ground at the destination.
+        if let Some(end_level) = host.level("minecraft:the_end")
+            && let Some(obs_key) = host.block_key("minecraft:obsidian")
+            && let Some(obs_state) = host.block_state_default(obs_key)
+            && let Some(air_key) = host.block_key("minecraft:air")
+            && let Some(air_state) = host.block_state_default(air_key)
+        {
+            for dx in -2..=2 {
+                for dz in -2..=2 {
+                    let _ = end_level.set_block(
+                        host,
+                        [100 + dx, 48, dz],
+                        obs_state,
+                        BlockUpdateFlags::CLIENTS,
+                    );
+                    for dy in 1..=3 {
+                        let _ = end_level.set_block(
+                            host,
+                            [100 + dx, 48 + dy, dz],
+                            air_state,
+                            BlockUpdateFlags::CLIENTS,
+                        );
+                    }
+                }
+            }
+        }
+
+        let player_ent = player.entity();
+        let _ = player_ent.teleport_to_level(
+            host,
+            "minecraft:the_end",
+            [100.5, 49.0, 0.5],
+            Some([90.0, 0.0]),
+        );
         Some(InteractionResult::Success)
     }
 }
