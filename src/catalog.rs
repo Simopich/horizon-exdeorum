@@ -97,7 +97,6 @@ pub const BLOCK_PATHS: &[&str] = &[
     "warped_compressed_sieve",
     "warped_crucible",
     "warped_sieve",
-    "witch_water",
 ];
 
 pub const NON_BLOCK_ITEM_PATHS: &[&str] = &[

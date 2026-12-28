@@ -19,10 +19,11 @@ use std::sync::{OnceLock, RwLock};
 
 use mod_api::{
     Block, BlockDropsEvent, BlockShapes, BlockUpdateFlags, BlocksEvent, Config, ConfigKind,
-    ConfigLoadingEvent, ConfigReloadingEvent, Flow, Hooks, HostSide, Identifier,
+    ConfigLoadingEvent, ConfigReloadingEvent, Flow, FluidModel, Hooks, HostSide, Identifier,
     InteractionResult, Item, ItemDrop, ItemKey, ItemStack, ItemsEvent, LevelHost, ModContainer,
     ModEnergyBuffer, PlayerBreakSpeedEvent, PlayerDestroyedBlockEvent, RegisterConfigsEvent,
-    Registrar, RegistrationContext, ServerHost, SoundSource, UseItemOnBlockEvent,
+    RegisterFluidModelsEvent, Registrar, RegistrationContext, ServerHost, SoundSource,
+    UseItemOnBlockEvent,
 };
 
 use crate::barrel::BarrelPart;
@@ -277,12 +278,21 @@ impl Hooks for ExDeorum {
                 block.collision_shapes = Some(end_cake_shape.clone());
             } else if *path == "infested_leaves" {
                 block.properties.occludes = Some(false);
-            } else if *path == "witch_water" {
-                block.item = false;
-                block.properties.occludes = Some(false);
             }
             event.blocks.push(block);
         }
+    }
+
+    fn register_fluid_models(
+        &self,
+        _cx: &RegistrationContext,
+        event: &mut RegisterFluidModelsEvent<'_>,
+    ) {
+        let mut model = FluidModel::default();
+        model.fluid = "exdeorum:witch_water".into();
+        model.still = Some("exdeorum:block/witch_water_still".into());
+        model.flowing = Some("exdeorum:block/witch_water_flowing".into());
+        event.models.push(model);
     }
 
     fn items(&self, _cx: &RegistrationContext, event: &mut ItemsEvent<'_>) {

@@ -1,0 +1,11 @@
+{
+  "sprite": "exdeorum:block/witch_water_still",
+  "tint": 4294967295,
+  "world": {
+    "tick_delay": 5,
+    "drop_off": 1,
+    "slope_find_distance": 4,
+    "source_conversion": false,
+    "bucket": false
+  }
+}

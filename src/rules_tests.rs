@@ -21,7 +21,7 @@ use crate::rules::{
 
 #[test]
 fn catalog_contains_expected_vanilla_and_core_counts() {
-    assert_eq!(BLOCK_PATHS.len(), 81);
+    assert_eq!(BLOCK_PATHS.len(), 80);
     assert_eq!(NON_BLOCK_ITEM_PATHS.len(), 73);
     assert!(BLOCK_PATHS.iter().any(|p| is_sieve_path(p)));
     assert!(BLOCK_PATHS.iter().any(|p| is_compressed_sieve_path(p)));
