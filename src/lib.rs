@@ -47,7 +47,7 @@ fn lookup_cached_item_key(id: &str) -> Option<ItemKey> {
     ITEM_KEY_BY_ID.get()?.get(id).copied()
 }
 
-fn lookup_cached_item_id(key: ItemKey) -> Option<&'static str> {
+pub fn lookup_cached_item_id(key: ItemKey) -> Option<&'static str> {
     ITEM_ID_BY_KEY.get()?.get(&key).map(String::as_str)
 }
 
@@ -457,6 +457,73 @@ impl Hooks for ExDeorum {
         };
         let bid = target_block.id(sh);
         let at = [pos[0] as f64 + 0.5, pos[1] as f64 + 0.5, pos[2] as f64 + 0.5];
+
+        // 0. Bucket placement & pickup for Witch Water and Porcelain Buckets.
+        let place_fluid = match hid.as_str() {
+            "exdeorum:witch_water_bucket" => Some(("exdeorum:witch_water", "minecraft:bucket", "minecraft:item.bucket.empty")),
+            "exdeorum:porcelain_witch_water_bucket" => Some(("exdeorum:witch_water", "exdeorum:porcelain_bucket", "minecraft:item.bucket.empty")),
+            "exdeorum:porcelain_water_bucket" => Some(("minecraft:water", "exdeorum:porcelain_bucket", "minecraft:item.bucket.empty")),
+            "exdeorum:porcelain_lava_bucket" => Some(("minecraft:lava", "exdeorum:porcelain_bucket", "minecraft:item.bucket.empty_lava")),
+            _ => None,
+        };
+        if let Some((fluid_block, return_bucket, sound)) = place_fluid {
+            let face = event.click.hit.face;
+            let place_pos = [pos[0] + face[0], pos[1] + face[1], pos[2] + face[2]];
+            let can_replace = level
+                .block(sh, place_pos)
+                .map(|b| {
+                    let bname = b.id(sh);
+                    bname == "minecraft:air"
+                        || bname == "minecraft:cave_air"
+                        || bname == "minecraft:void_air"
+                        || bname == "minecraft:water"
+                        || bname == "exdeorum:witch_water"
+                })
+                .unwrap_or(false);
+            if can_replace
+                && let Some(fk) = sh.block_key(fluid_block)
+                && let Some(fstate) = sh.block_state_default(fk)
+            {
+                let _ = level.set_block(sh, place_pos, fstate, BlockUpdateFlags::CLIENTS);
+                if player.game_mode(sh) != Some(mod_api::GameMode::Creative)
+                    && let Some(slot) = player.selected_slot(sh)
+                    && let Some(rk) = host_item_key(sh, return_bucket)
+                {
+                    let _ = player.set_inventory_slot(sh, slot as u32, ItemStack::new(rk, 1));
+                }
+                level.play_sound(sh, sound, at, SoundSource::Blocks, 1.0, 1.0);
+                *event.cancellation_result = InteractionResult::Success;
+                return Flow::Cancel;
+            }
+        }
+        if (hid == "minecraft:bucket" || hid == "exdeorum:porcelain_bucket")
+            && bid == "exdeorum:witch_water"
+            && let Some(air_key) = sh.block_key("minecraft:air")
+            && let Some(air_state) = sh.block_state_default(air_key)
+        {
+            let filled = if hid == "minecraft:bucket" {
+                "exdeorum:witch_water_bucket"
+            } else {
+                "exdeorum:porcelain_witch_water_bucket"
+            };
+            let _ = level.set_block(sh, pos, air_state, BlockUpdateFlags::CLIENTS);
+            if player.game_mode(sh) != Some(mod_api::GameMode::Creative)
+                && let Some(slot) = player.selected_slot(sh)
+                && let Some(fk) = host_item_key(sh, filled)
+            {
+                let _ = player.set_inventory_slot(sh, slot as u32, ItemStack::new(fk, 1));
+            }
+            level.play_sound(
+                sh,
+                "minecraft:item.bucket.fill",
+                at,
+                SoundSource::Blocks,
+                1.0,
+                1.0,
+            );
+            *event.cancellation_result = InteractionResult::Success;
+            return Flow::Cancel;
+        }
 
         // 1. Silkworm infests vanilla leaves.
         if hid == "exdeorum:silkworm"

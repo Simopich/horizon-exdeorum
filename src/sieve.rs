@@ -449,21 +449,44 @@ impl BlockEntityPart for SievePart {
         let contents_id = Self::nbt_str(nbt, NBT_CONTENTS);
         let progress = (Self::nbt_i32(nbt, NBT_PROGRESS) as f32 / 1000.0).clamp(0.0, 1.0);
 
-        // 1. Render flat mesh strictly inside the hollow sieve frame.
-        if let Some(mid) = mesh_id.as_deref()
-            && let Some(ikey) = Self::lookup_item_key(host, mid)
-            && let Some(stack) = ItemStack::new(ikey, 1)
-        {
-            event.draw.push();
-            event.draw.translate([0.5, MESH_Y, 0.5]);
-            event.draw.rotate_about([1.0, 0.0, 0.0], 90.0, [0.0, 0.0, 0.0]);
-            event
-                .draw
-                .scale([INNER_SIZE_XZ * 0.98, INNER_SIZE_XZ * 0.98, 0.08]);
-            let _ = event
-                .draw
-                .item(&stack, ItemDisplayContext::Fixed, None, 0);
-            event.draw.pop();
+        // 1. Render authentic woven mesh texture (`exdeorum:item/mesh/<tier>_mesh`)
+        //    strictly inside the hollow sieve frame (top + bottom faces so it is visible from below too).
+        if let Some(mid) = mesh_id.as_deref() {
+            let short = mid.strip_prefix("exdeorum:").unwrap_or(mid);
+            let sprite = format!("exdeorum:item/mesh/{short}");
+            let x0 = INNER_MIN_XZ;
+            let x1 = INNER_MAX_XZ;
+            let z0 = INNER_MIN_XZ;
+            let z1 = INNER_MAX_XZ;
+            let y_top = MESH_Y + 0.004;
+            let y_bot = MESH_Y - 0.004;
+            let drawn_top = event.draw.quad(
+                &sprite,
+                [[x0, y_top, z0], [x0, y_top, z1], [x1, y_top, z1], [x1, y_top, z0]],
+                [0.0, 0.0, 16.0, 16.0],
+                0xFF_FFFF,
+            );
+            let _ = event.draw.quad(
+                &sprite,
+                [[x0, y_bot, z1], [x0, y_bot, z0], [x1, y_bot, z0], [x1, y_bot, z1]],
+                [0.0, 0.0, 16.0, 16.0],
+                0xFF_FFFF,
+            );
+            if !drawn_top
+                && let Some(ikey) = Self::lookup_item_key(host, mid)
+                && let Some(stack) = ItemStack::new(ikey, 1)
+            {
+                event.draw.push();
+                event.draw.translate([0.5, MESH_Y, 0.5]);
+                event.draw.rotate_about([1.0, 0.0, 0.0], 90.0, [0.0, 0.0, 0.0]);
+                event
+                    .draw
+                    .scale([INNER_SIZE_XZ * 0.98, INNER_SIZE_XZ * 0.98, 0.08]);
+                let _ = event
+                    .draw
+                    .item(&stack, ItemDisplayContext::Fixed, None, 0);
+                event.draw.pop();
+            }
         }
 
         // 2. Render siftable block shrinking downward as progress approaches 100%.

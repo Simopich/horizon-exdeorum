@@ -28,7 +28,6 @@ const DATA_REDSTONE_MODE: usize = 4;
 const DATA_EXPORT_READY: usize = 5;
 const DATA_LEN: usize = 6;
 
-const NBT_CONTENTS: &str = "ex_contents";
 const NBT_PROGRESS: &str = "ex_progress";
 const NBT_SPREAD_TIMER: &str = "ex_spread_timer";
 
@@ -526,23 +525,25 @@ impl BlockEntityPart for MechanicalSievePart {
 
     fn block_entity_submit(
         &self,
-        host: &dyn ClientHost,
+        _host: &dyn ClientHost,
         event: &mut BlockEntitySubmitEvent<'_>,
     ) {
-        if let Ok(ident) = mod_api::Identifier::parse("exdeorum:string_mesh")
-            && let Some(ikey) = host.item_key(&ident)
-            && let Some(stack) = ItemStack::new(ikey, 1)
-            && event.entity.nbt.contains_key(&NBT_CONTENTS.into())
-        {
-            event.draw.push();
-            event.draw.translate([0.5, 0.72, 0.5]);
-            event.draw.rotate_about([1.0, 0.0, 0.0], 90.0, [0.0, 0.0, 0.0]);
-            event.draw.scale([0.8, 0.8, 0.08]);
-            let _ = event
-                .draw
-                .item(&stack, ItemDisplayContext::Fixed, None, 0);
-            event.draw.pop();
+        if let Some(mesh_stack) = event.entity.items.get(1).and_then(|s| s.as_ref()) {
+            let short = if let Some(id) = crate::lookup_cached_item_id(mesh_stack.item()) {
+                id.strip_prefix("exdeorum:").unwrap_or(id)
+            } else {
+                "string_mesh"
+            };
+            let sprite = format!("exdeorum:item/mesh/{short}");
+            let (x0, x1, z0, z1, y) = (0.064, 0.936, 0.064, 0.936, 0.72);
+            let _ = event.draw.quad(
+                &sprite,
+                [[x0, y, z0], [x0, y, z1], [x1, y, z1], [x1, y, z0]],
+                [0.0, 0.0, 16.0, 16.0],
+                0xFF_FFFF,
+            );
         }
+        let _ = ItemDisplayContext::Fixed;
         event.draw.keep();
     }
 
