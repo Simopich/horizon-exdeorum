@@ -18,7 +18,8 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::{OnceLock, RwLock};
 
 use mod_api::{
-    ActiveEffect, Block, BlockDropsEvent, BlockShapes, BlockUpdateFlags, BlocksEvent, Compound,
+    ActiveEffect, Block, BlockDropsEvent, BlockShapes, BlockStateProperty, BlockUpdateFlags,
+    BlocksEvent, Compound,
     Config, ConfigKind, ConfigLoadingEvent, ConfigReloadingEvent, EntityTickListenedEvent,
     EntityTickPostEvent, Flow, FluidModel, Hooks, HostSide, Identifier, InteractionResult, Item,
     ItemDrop, ItemKey, ItemStack, ItemsEvent, LevelHost, ModContainer, ModEnergyBuffer,
@@ -168,7 +169,7 @@ impl Hooks for ExDeorum {
                 faces: [vec![2], vec![0], vec![0], vec![0], vec![0], vec![0]],
                 inputs: vec![0, 1],
                 outputs: vec![2],
-                menu: Some("minecraft:generic_9x1".to_owned()),
+                menu: Some("exdeorum:mechanical_hammer".to_owned()),
             },
         );
         r.block_energy(
@@ -203,7 +204,7 @@ impl Hooks for ExDeorum {
                 ],
                 inputs: vec![0, 1],
                 outputs: ms_outputs,
-                menu: Some("minecraft:generic_9x3".to_owned()),
+                menu: Some("exdeorum:mechanical_sieve".to_owned()),
             },
         );
         r.block_energy(
@@ -311,6 +312,27 @@ impl Hooks for ExDeorum {
                 block.collision_shapes = Some(end_cake_shape.clone());
             } else if *path == "infested_leaves" {
                 block.properties.occludes = Some(false);
+            } else if *path == "mechanical_hammer" {
+                block.state_properties.insert(
+                    "facing".to_owned(),
+                    BlockStateProperty::Enum {
+                        values: vec![
+                            "north".to_owned(),
+                            "south".to_owned(),
+                            "west".to_owned(),
+                            "east".to_owned(),
+                        ],
+                    },
+                );
+                block
+                    .state_properties
+                    .insert("running".to_owned(), BlockStateProperty::Boolean);
+                block
+                    .default_state
+                    .insert("facing".to_owned(), "north".to_owned());
+                block
+                    .default_state
+                    .insert("running".to_owned(), "false".to_owned());
             }
             event.blocks.push(block);
         }

@@ -16,7 +16,7 @@ use crate::rules::{
     EFFICIENCY_PER_LEVEL, INFESTED_MAX_PROGRESS, INFESTED_PROGRESS_INTERVAL,
     INFESTED_SPREAD_INTERVAL, INFESTED_SPREAD_THRESHOLD, MECH_HAMMER_PROGRESS_INTERVAL,
     MECH_HAMMER_SLOTS, MECH_HAMMER_TOTAL_PROGRESS, MECH_SIEVE_SLOTS, MECHANICAL_SIEVE_INTERVAL,
-    REDSTONE_IGNORE, Rng, find_compressed_hammer_recipe, find_hammer_recipe, has_sieve_recipes,
+    Rng, find_compressed_hammer_recipe, find_hammer_recipe, has_sieve_recipes,
     parse_enchant_level_from_debug, redstone_allows, roll_amount, roll_sieve_drops,
 };
 
@@ -31,8 +31,8 @@ const BTN_REDSTONE_MODE: i32 = 0;
 
 fn redstone_mode_label(mode: i32) -> (&'static str, &'static str, u32) {
     match mode {
-        1 => ("HI", "High (requires signal)", 0xFFC6_2828),
-        2 => ("LO", "Low (runs without signal)", 0xFFEF_6C00),
+        1 => ("LO", "Low (runs without signal)", 0xFFEF_6C00),
+        2 => ("HI", "High (requires signal)", 0xFFC6_2828),
         _ => ("IGN", "Ignore (always on)", 0xFF2E_7D32),
     }
 }
@@ -52,8 +52,52 @@ fn cycle_redstone_mode(entity: &mut mod_api::ModBlockEntityView<'_>, _host: &mut
     entity.data[DATA_REDSTONE_MODE] = (entity.data[DATA_REDSTONE_MODE] + 1) % 3;
 }
 
+const NBT_ENERGY: &str = "energy";
 const NBT_PROGRESS: &str = "ex_progress";
 const NBT_SPREAD_TIMER: &str = "ex_spread_timer";
+
+fn read_nbt_energy(nbt: &Compound) -> i32 {
+    match nbt.get(&NBT_ENERGY.into()) {
+        Some(Tag::Int(n)) => (*n).max(0),
+        _ => 0,
+    }
+}
+
+fn write_nbt_energy(nbt: &mut Compound, amount: i32) {
+    nbt.insert(NBT_ENERGY.into(), Tag::Int(amount.max(0)));
+}
+
+fn is_redstone_powered(host: &mut dyn ServerHost, pos: [i32; 3]) -> bool {
+    let dim = host.dimension();
+    host.level(dim)
+        .map(|level| level.has_neighbor_signal(host, pos))
+        .unwrap_or(false)
+}
+
+fn set_hammer_running(host: &mut dyn ServerHost, pos: [i32; 3], running: bool) {
+    let dim = host.dimension();
+    let Some(level) = host.level(dim) else {
+        return;
+    };
+    let Some(cur_state) = level.block_state(host, pos) else {
+        return;
+    };
+    let run_str = if running { "true" } else { "false" };
+    let other_str = if running { "false" } else { "true" };
+    for facing in ["north", "south", "west", "east"] {
+        let same_spec = format!("exdeorum:mechanical_hammer[facing={facing},running={run_str}]");
+        if host.block_state_id(&same_spec) == Some(cur_state) {
+            return;
+        }
+        let other_spec = format!("exdeorum:mechanical_hammer[facing={facing},running={other_str}]");
+        if host.block_state_id(&other_spec) == Some(cur_state) {
+            if let Some(target) = host.block_state_id(&same_spec) {
+                let _ = level.set_block(host, pos, target, BlockUpdateFlags::CLIENTS);
+            }
+            return;
+        }
+    }
+}
 
 fn ensure_data(data: &mut Vec<i32>) {
     if data.len() < DATA_LEN {
@@ -131,14 +175,13 @@ fn sync_and_pull_energy(host: &mut dyn ServerHost, entity: mod_api::BlockEntityR
     };
     let mut data = entity.data_slots(host).unwrap_or_default();
     ensure_data(&mut data);
-    let mut cur = data[DATA_ENERGY].max(0) as u32;
 
-    if let Some(self_e) = level.capability(host, &ENERGY, pos, None) {
-        let amt = self_e.amount(host);
-        if amt > cur {
-            cur = amt.min(max_energy);
-        }
-    }
+    // `nbt["energy"]` (exposed via the `ENERGY` capability) is the single source of truth.
+    let self_cap = level.capability(host, &ENERGY, pos, None);
+    let mut cur = self_cap
+        .as_ref()
+        .map(|cap| cap.amount(host).min(max_energy))
+        .unwrap_or(0);
 
     let room = max_energy.saturating_sub(cur);
     if room > 0 {
@@ -162,7 +205,14 @@ fn sync_and_pull_energy(host: &mut dyn ServerHost, entity: mod_api::BlockEntityR
                     .transaction(|host, tx| Ok::<u32, ()>(src.extract(host, tx, want)))
                     .unwrap_or(0);
                 if pulled > 0 {
-                    cur = cur.saturating_add(pulled).min(max_energy);
+                    if let Some(dst) = self_cap.as_ref() {
+                        let stored = host
+                            .transaction(|host, tx| Ok::<u32, ()>(dst.insert(host, tx, pulled)))
+                            .unwrap_or(0);
+                        cur = cur.saturating_add(stored).min(max_energy);
+                    } else {
+                        cur = cur.saturating_add(pulled).min(max_energy);
+                    }
                 }
             }
         }
@@ -252,24 +302,30 @@ impl BlockEntityPart for MechanicalHammerPart {
         ensure_data(&mut event.entity.data);
 
         let max_e = cfg.mechanical_hammer_energy_storage as i32;
+        let energy = read_nbt_energy(&event.entity.nbt).min(max_e);
+        event.entity.data[DATA_ENERGY] = energy;
         event.entity.data[DATA_MAX_ENERGY] = max_e;
         event.entity.data[DATA_MAX_PROGRESS] = MECH_HAMMER_TOTAL_PROGRESS;
         event.entity.data[DATA_EXPORT_READY] = 0;
 
         let mode = event.entity.data[DATA_REDSTONE_MODE].clamp(0, 2) as u8;
-        if !redstone_allows(mode, false) {
+        let powered = is_redstone_powered(host, event.pos);
+        if !redstone_allows(mode, powered) {
+            set_hammer_running(host, event.pos, false);
             return;
         }
 
         let input_id = event.entity.items[0].as_ref().map(|s| s.item().id(host));
         let Some(in_id) = input_id.as_deref() else {
             event.entity.data[DATA_PROGRESS] = 0;
+            set_hammer_running(host, event.pos, false);
             return;
         };
         let Some((res_id, res_spec)) =
             find_hammer_recipe(in_id).or_else(|| find_compressed_hammer_recipe(in_id))
         else {
             event.entity.data[DATA_PROGRESS] = 0;
+            set_hammer_running(host, event.pos, false);
             return;
         };
 
@@ -287,15 +343,19 @@ impl BlockEntityPart for MechanicalHammerPart {
             None => (false, 0),
         };
         if !hammer_ok {
+            set_hammer_running(host, event.pos, false);
             return;
         }
 
-        let energy = event.entity.data[DATA_ENERGY];
         let cost = cfg.mechanical_hammer_energy_consumption as i32;
         if energy < cost {
+            set_hammer_running(host, event.pos, false);
             return;
         }
-        event.entity.data[DATA_ENERGY] = (energy - cost).max(0);
+        let new_energy = (energy - cost).max(0);
+        write_nbt_energy(&mut event.entity.nbt, new_energy);
+        event.entity.data[DATA_ENERGY] = new_energy;
+        set_hammer_running(host, event.pos, true);
 
         let step = ((MECH_HAMMER_PROGRESS_INTERVAL as f32)
             * (1.0 + eff as f32 * EFFICIENCY_PER_LEVEL))
@@ -520,12 +580,15 @@ impl BlockEntityPart for MechanicalSievePart {
         ensure_data(&mut event.entity.data);
 
         let max_e = cfg.mechanical_sieve_energy_storage as i32;
+        let energy = read_nbt_energy(&event.entity.nbt).min(max_e);
+        event.entity.data[DATA_ENERGY] = energy;
         event.entity.data[DATA_MAX_ENERGY] = max_e;
         event.entity.data[DATA_MAX_PROGRESS] = 1000;
         event.entity.data[DATA_EXPORT_READY] = 0;
 
         let mode = event.entity.data[DATA_REDSTONE_MODE].clamp(0, 2) as u8;
-        if !redstone_allows(mode, false) {
+        let powered = is_redstone_powered(host, event.pos);
+        if !redstone_allows(mode, powered) {
             return;
         }
         let mesh_id = event.entity.items[1].as_ref().map(|s| s.item().id(host));
@@ -539,12 +602,13 @@ impl BlockEntityPart for MechanicalSievePart {
             return;
         };
 
-        let energy = event.entity.data[DATA_ENERGY];
         let cost = cfg.mechanical_sieve_energy_consumption as i32;
         if energy < cost {
             return;
         }
-        event.entity.data[DATA_ENERGY] = (energy - cost).max(0);
+        let new_energy = (energy - cost).max(0);
+        write_nbt_energy(&mut event.entity.nbt, new_energy);
+        event.entity.data[DATA_ENERGY] = new_energy;
 
         let eff = enchant_level(host, event.entity.items[1].as_ref(), "minecraft:efficiency");
         let fortune = enchant_level(host, event.entity.items[1].as_ref(), "minecraft:fortune");
@@ -811,7 +875,6 @@ impl BlockEntityPart for InfestedLeavesPart {
                     .insert(NBT_SPREAD_TIMER.into(), Tag::Int(timer));
             }
         }
-        let _ = REDSTONE_IGNORE;
     }
 
     fn block_entity_submit(
