@@ -283,7 +283,9 @@ impl SievePart {
             return Some(InteractionResult::Success);
         }
 
-        // 3. Empty sieve contents -> try inserting siftable block into self (and matching neighbors).
+        // 3. Empty sieve contents -> try inserting siftable block into clicked sieve first,
+        //    then matching neighbors in range. Track remaining count explicitly because
+        //    `ItemStack::set_count(0)` is rejected by Horizon (count must be >= 1).
         if contents_now.is_none() {
             if let Some(ref hid) = held_id
                 && has_sieve_recipes(&mesh_id, hid, compressed)
@@ -296,41 +298,49 @@ impl SievePart {
                 } else {
                     0
                 };
-                let mut inserted = 0u32;
+                let mut available = remaining.count();
+                let mut targets = Vec::with_capacity(((2 * range + 1) * (2 * range + 1)) as usize);
+                targets.push(pos);
                 for dx in -range..=range {
                     for dz in -range..=range {
-                        if !is_creative && remaining.count() == 0 {
-                            break;
-                        }
-                        let npos = [pos[0] + dx, pos[1], pos[2] + dz];
-                        if Self::is_compressed_block(host, level, npos) != compressed {
+                        if dx == 0 && dz == 0 {
                             continue;
                         }
-                        let Some(nbe) = host.block_entity(level, npos) else {
-                            continue;
-                        };
-                        let mut nnbt = nbe.data(host).unwrap_or_default();
-                        if Self::nbt_str(&nnbt, NBT_MESH).as_deref() != Some(mesh_id.as_str())
-                            || Self::nbt_str(&nnbt, NBT_CONTENTS).is_some()
-                        {
-                            continue;
-                        }
-                        Self::set_str(&mut nnbt, NBT_CONTENTS, Some(hid));
-                        nnbt.insert(NBT_PROGRESS.into(), Tag::Int(0));
-                        let _ = nbe.replace_data(host, nnbt);
-                        Self::sync_be(host, npos);
-                        inserted += 1;
-                        if !is_creative {
-                            let new_c = remaining.count().saturating_sub(1);
-                            let _ = remaining.set_count(new_c);
-                        }
+                        targets.push([pos[0] + dx, pos[1], pos[2] + dz]);
+                    }
+                }
+                let mut inserted = 0u32;
+                for npos in targets {
+                    if !is_creative && available == 0 {
+                        break;
+                    }
+                    if Self::is_compressed_block(host, level, npos) != compressed {
+                        continue;
+                    }
+                    let Some(nbe) = host.block_entity(level, npos) else {
+                        continue;
+                    };
+                    let mut nnbt = nbe.data(host).unwrap_or_default();
+                    if Self::nbt_str(&nnbt, NBT_MESH).as_deref() != Some(mesh_id.as_str())
+                        || Self::nbt_str(&nnbt, NBT_CONTENTS).is_some()
+                    {
+                        continue;
+                    }
+                    Self::set_str(&mut nnbt, NBT_CONTENTS, Some(hid));
+                    nnbt.insert(NBT_PROGRESS.into(), Tag::Int(0));
+                    let _ = nbe.replace_data(host, nnbt);
+                    Self::sync_be(host, npos);
+                    inserted += 1;
+                    if !is_creative {
+                        available = available.saturating_sub(1);
                     }
                 }
                 if inserted > 0 {
                     if !is_creative {
-                        let out = if remaining.count() == 0 {
+                        let out = if available == 0 {
                             None
                         } else {
+                            let _ = remaining.set_count(available);
                             Some(remaining)
                         };
                         Self::set_player_hand(host, player, hand, out);
