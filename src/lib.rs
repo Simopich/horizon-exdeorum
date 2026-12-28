@@ -21,8 +21,8 @@ use mod_api::{
     Block, BlockDropsEvent, BlockShapes, BlockUpdateFlags, BlocksEvent, Config, ConfigKind,
     ConfigLoadingEvent, ConfigReloadingEvent, Flow, Hooks, HostSide, Identifier,
     InteractionResult, Item, ItemDrop, ItemKey, ItemStack, ItemsEvent, LevelHost, ModContainer,
-    PlayerBreakSpeedEvent, PlayerDestroyedBlockEvent, RegisterConfigsEvent, Registrar,
-    RegistrationContext, ServerHost, SoundSource, UseItemOnBlockEvent,
+    ModEnergyBuffer, PlayerBreakSpeedEvent, PlayerDestroyedBlockEvent, RegisterConfigsEvent,
+    Registrar, RegistrationContext, ServerHost, SoundSource, UseItemOnBlockEvent,
 };
 
 use crate::barrel::BarrelPart;
@@ -140,6 +140,16 @@ impl Hooks for ExDeorum {
                 menu: Some("minecraft:generic_9x1".to_owned()),
             },
         );
+        r.block_energy(
+            &mh_key,
+            ModEnergyBuffer {
+                capacity: 40_000,
+                max_insert: 4_000,
+                max_extract: 40,
+                insert_faces: [true; 6],
+                extract_faces: [false; 6],
+            },
+        );
 
         let ms_be = r
             .block_entity_type("mechanical_sieve")
@@ -163,6 +173,16 @@ impl Hooks for ExDeorum {
                 inputs: vec![0, 1],
                 outputs: ms_outputs,
                 menu: Some("minecraft:generic_9x3".to_owned()),
+            },
+        );
+        r.block_energy(
+            &ms_key,
+            ModEnergyBuffer {
+                capacity: 40_000,
+                max_insert: 4_000,
+                max_extract: 40,
+                insert_faces: [true; 6],
+                extract_faces: [false; 6],
             },
         );
 

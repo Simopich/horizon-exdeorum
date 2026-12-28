@@ -46,7 +46,7 @@ dependencies = [
 
 [[package]]
 name = "exdeorum"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "horizon-mod-api",
 ]

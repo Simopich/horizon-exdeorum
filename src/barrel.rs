@@ -588,9 +588,26 @@ impl BlockEntityPart for BarrelPart {
             return;
         }
 
-        // 2. Fluid box strictly inside `[2..14, 1..14, 2..14]`.
+        // 2. Fluid box / authentic sprite strictly inside `[2..14, 1..14, 2..14]`.
         if fluid_amt > 0 && fluid_code != FLUID_EMPTY {
             let progress = (Self::nbt_i32(nbt, NBT_PROGRESS) as f32 / 1000.0).clamp(0.0, 1.0);
+            let y_top = barrel_fill_y_top(fluid_amt);
+            if fluid_code == FLUID_WITCH_WATER {
+                let x0 = INNER_MIN_XZ;
+                let x1 = INNER_MAX_XZ;
+                let z0 = INNER_MIN_XZ;
+                let z1 = INNER_MAX_XZ;
+                let drawn = event.draw.quad(
+                    "exdeorum:block/witch_water_still",
+                    [[x0, y_top, z0], [x0, y_top, z1], [x1, y_top, z1], [x1, y_top, z0]],
+                    [2.0, 2.0, 14.0, 14.0],
+                    0xFF_FFFF,
+                );
+                if drawn {
+                    event.draw.keep();
+                    return;
+                }
+            }
             let render_fluid = match fluid_code {
                 FLUID_LAVA => "minecraft:lava",
                 _ => "minecraft:water",
@@ -616,7 +633,6 @@ impl BlockEntityPart for BarrelPart {
                 let stack = FluidStack::new(fkey, u32::from(fluid_amt));
                 let mut opts = FluidBoxOptions::new(false, 0.0);
                 opts.argb = Some(argb);
-                let y_top = barrel_fill_y_top(fluid_amt);
                 let _ = event.draw.fluid_box(
                     &stack,
                     [

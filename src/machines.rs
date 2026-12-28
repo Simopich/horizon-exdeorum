@@ -3,8 +3,8 @@
 use mod_api::{
     AnalogOutputEvent, BlockClick, BlockEntityPart, BlockEntitySubmitEvent,
     BlockEntityTickEvent, BlockEntityTickPostEvent, BlockEntityTicksEvent,
-    BlockEntityUpdateTagEvent, BlockPart, BlockUpdateFlags, ClientHost, Compound, Direction, Flow,
-    GameMode, Host, HostTransaction, ITEMS, InteractionResult, ItemDisplayContext,
+    BlockEntityUpdateTagEvent, BlockPart, BlockUpdateFlags, ClientHost, Compound, Direction,
+    ENERGY, Flow, GameMode, Host, HostTransaction, ITEMS, InteractionResult, ItemDisplayContext,
     ItemKey, ItemStack, LevelHost, MenuQuickMoveEvent, Screen, ScreenDrawEvent, ScreenEvent,
     ScreenTooltipEvent, ServerHost, SoundSource, Tag, UseItemOnEvent, UseWithoutItemEvent,
     move_resources,
@@ -96,6 +96,58 @@ fn insert_stack_into_range(
         }
     }
     count == 0
+}
+
+fn sync_and_pull_energy(host: &mut dyn ServerHost, entity: mod_api::BlockEntityRef, max_energy: u32) {
+    let Some(pos) = entity.position(host) else {
+        return;
+    };
+    let Some(level) = entity.level(host) else {
+        return;
+    };
+    let mut data = entity.data_slots(host).unwrap_or_default();
+    ensure_data(&mut data);
+    let mut cur = data[DATA_ENERGY].max(0) as u32;
+
+    if let Some(self_e) = level.capability(host, &ENERGY, pos, None) {
+        let amt = self_e.amount(host);
+        if amt > cur {
+            cur = amt.min(max_energy);
+        }
+    }
+
+    let room = max_energy.saturating_sub(cur);
+    if room > 0 {
+        let offsets = [
+            ([0, -1, 0], Direction::Up),
+            ([0, 1, 0], Direction::Down),
+            ([0, 0, -1], Direction::South),
+            ([0, 0, 1], Direction::North),
+            ([-1, 0, 0], Direction::East),
+            ([1, 0, 0], Direction::West),
+        ];
+        for (off, src_face) in offsets {
+            let room_now = max_energy.saturating_sub(cur);
+            if room_now == 0 {
+                break;
+            }
+            let npos = [pos[0] + off[0], pos[1] + off[1], pos[2] + off[2]];
+            if let Some(src) = level.capability(host, &ENERGY, npos, Some(src_face)) {
+                let want = room_now.min(4_000);
+                let pulled = host
+                    .transaction(|host, tx| Ok::<u32, ()>(src.extract(host, tx, want)))
+                    .unwrap_or(0);
+                if pulled > 0 {
+                    cur = cur.saturating_add(pulled).min(max_energy);
+                }
+            }
+        }
+    }
+
+    if cur as i32 != data[DATA_ENERGY] {
+        data[DATA_ENERGY] = cur as i32;
+        let _ = entity.set_data_slots(host, data);
+    }
 }
 
 fn export_down(host: &mut dyn ServerHost, entity: mod_api::BlockEntityRef) {
@@ -265,6 +317,8 @@ impl BlockEntityPart for MechanicalHammerPart {
         host: &mut dyn ServerHost,
         event: &mut BlockEntityTickPostEvent<'_>,
     ) {
+        let cfg = current_config();
+        sync_and_pull_energy(host, event.entity, cfg.mechanical_hammer_energy_storage);
         export_down(host, event.entity);
     }
 
@@ -520,6 +574,8 @@ impl BlockEntityPart for MechanicalSievePart {
         host: &mut dyn ServerHost,
         event: &mut BlockEntityTickPostEvent<'_>,
     ) {
+        let cfg = current_config();
+        sync_and_pull_energy(host, event.entity, cfg.mechanical_sieve_energy_storage);
         export_down(host, event.entity);
     }
 
