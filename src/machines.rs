@@ -411,28 +411,11 @@ impl BlockEntityPart for MechanicalHammerPart {
         }
     }
 
-    fn menu_quick_move(&self, host: &mut dyn ServerHost, event: &mut MenuQuickMoveEvent<'_>) -> Flow {
-        if event.slot < event.container_slots {
-            return Flow::Continue;
-        }
-        ensure_items(&mut event.entity.items, 9);
-        let id = event.stack.item().id(host);
-        let target = if (is_hammer_id(&id) || is_compressed_hammer_id(&id))
-            && event.entity.items[1].is_none()
-        {
-            Some(1)
-        } else if (find_hammer_recipe(&id).is_some() || find_compressed_hammer_recipe(&id).is_some())
-            && event.entity.items[0].is_none()
-        {
-            Some(0)
-        } else {
-            None
-        };
-        if let Some(t) = target {
-            event.entity.items[t] = Some(event.stack.clone());
-            let _ = event.stack.set_count(0);
-            return Flow::Cancel;
-        }
+    fn menu_quick_move(&self, _host: &mut dyn ServerHost, _event: &mut MenuQuickMoveEvent<'_>) -> Flow {
+        // Let Horizon's own quickMoveStack move items between the player inventory and
+        // ModContainer inputs [0, 1] / outputs [2]. Writing to entity.items and calling
+        // event.stack.set_count(0) fails silently because ItemStack::count is NonZeroU32,
+        // which would duplicate the stack when Flow::Cancel is returned.
         Flow::Continue
     }
 }
@@ -683,28 +666,11 @@ impl BlockEntityPart for MechanicalSievePart {
         }
     }
 
-    fn menu_quick_move(&self, host: &mut dyn ServerHost, event: &mut MenuQuickMoveEvent<'_>) -> Flow {
-        if event.slot < event.container_slots {
-            return Flow::Continue;
-        }
-        ensure_items(&mut event.entity.items, 27);
-        let id = event.stack.item().id(host);
-        let target = if is_mesh_id(&id) && event.entity.items[1].is_none() {
-            Some(1)
-        } else if event.entity.items[1]
-            .as_ref()
-            .is_some_and(|m| has_sieve_recipes(&m.item().id(host), &id, false))
-            && event.entity.items[0].is_none()
-        {
-            Some(0)
-        } else {
-            None
-        };
-        if let Some(t) = target {
-            event.entity.items[t] = Some(event.stack.clone());
-            let _ = event.stack.set_count(0);
-            return Flow::Cancel;
-        }
+    fn menu_quick_move(&self, _host: &mut dyn ServerHost, _event: &mut MenuQuickMoveEvent<'_>) -> Flow {
+        // Let Horizon's own quickMoveStack move items between the player inventory and
+        // ModContainer inputs [0, 1] / outputs [2..22]. Writing to entity.items and calling
+        // event.stack.set_count(0) fails silently because ItemStack::count is NonZeroU32,
+        // which would duplicate the stack when Flow::Cancel is returned.
         Flow::Continue
     }
 }
