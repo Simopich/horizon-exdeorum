@@ -1,0 +1,13 @@
+Ex Deorum for Horizon (`exdeorum`)
+Licensed under the GNU General Public License v3.0 (`GPL-3.0-only`).
+
+This project is a Rust/WebAssembly port of Ex Deorum 5.1 for Horizon (Minecraft 26.4.1).
+
+Upstream project:
+  Ex Deorum by thedarkcolour
+  https://github.com/thedarkcolour/ExDeorum
+  License: GNU General Public License v3.0 (GPL-3.0-only)
+
+Original textures, blockstates, models, and recipe tables derived from Ex Deorum 5.1
+remain subject to the GNU General Public License v3.0.
+No Minecraft, Mojang, or Microsoft textures or source code are included.

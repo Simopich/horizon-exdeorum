@@ -1,0 +1,802 @@
+//! Mechanical Hammer, Mechanical Sieve, Infested Leaves, and End Cake parts.
+
+use mod_api::{
+    AnalogOutputEvent, BlockClick, BlockEntityPart, BlockEntitySubmitEvent,
+    BlockEntityTickEvent, BlockEntityTickPostEvent, BlockEntityTicksEvent,
+    BlockEntityUpdateTagEvent, BlockPart, BlockUpdateFlags, ClientHost, Compound, Direction, Flow,
+    GameMode, Host, HostTransaction, ITEMS, InteractionResult, ItemDisplayContext,
+    ItemKey, ItemStack, LevelHost, MenuQuickMoveEvent, Screen, ScreenDrawEvent, ScreenEvent,
+    ScreenTooltipEvent, ServerHost, SoundSource, Tag, UseItemOnEvent, UseWithoutItemEvent,
+    move_resources,
+};
+
+use crate::catalog::{is_compressed_hammer_id, is_hammer_id, is_mesh_id};
+use crate::current_config;
+use crate::rules::{
+    EFFICIENCY_PER_LEVEL, INFESTED_MAX_PROGRESS, INFESTED_PROGRESS_INTERVAL,
+    INFESTED_SPREAD_INTERVAL, INFESTED_SPREAD_THRESHOLD, MECH_HAMMER_PROGRESS_INTERVAL,
+    MECH_HAMMER_SLOTS, MECH_HAMMER_TOTAL_PROGRESS, MECH_SIEVE_SLOTS, MECHANICAL_SIEVE_INTERVAL,
+    REDSTONE_IGNORE, Rng, find_compressed_hammer_recipe, find_hammer_recipe, has_sieve_recipes,
+    parse_enchant_level_from_debug, redstone_allows, roll_amount, roll_sieve_drops,
+};
+
+const DATA_ENERGY: usize = 0;
+const DATA_MAX_ENERGY: usize = 1;
+const DATA_PROGRESS: usize = 2;
+const DATA_MAX_PROGRESS: usize = 3;
+const DATA_REDSTONE_MODE: usize = 4;
+const DATA_EXPORT_READY: usize = 5;
+const DATA_LEN: usize = 6;
+
+const NBT_CONTENTS: &str = "ex_contents";
+const NBT_PROGRESS: &str = "ex_progress";
+const NBT_SPREAD_TIMER: &str = "ex_spread_timer";
+
+fn ensure_data(data: &mut Vec<i32>) {
+    if data.len() < DATA_LEN {
+        data.resize(DATA_LEN, 0);
+    }
+}
+
+fn ensure_items(items: &mut Vec<Option<ItemStack>>, min_len: usize) {
+    if items.len() < min_len {
+        items.resize(min_len, None);
+    }
+}
+
+fn enchant_level(host: &dyn Host, stack: Option<&ItemStack>, id: &str) -> u32 {
+    let Some(s) = stack else {
+        return 0;
+    };
+    let dbg = format!("{:?}", s.to_nbt(host));
+    parse_enchant_level_from_debug(&dbg, id)
+}
+
+fn insert_stack_into_range(
+    host: &dyn Host,
+    items: &mut [Option<ItemStack>],
+    start: usize,
+    item_id: &str,
+    mut count: u32,
+) -> bool {
+    if count == 0 {
+        return true;
+    }
+    let Ok(ident) = mod_api::Identifier::parse(item_id) else {
+        return false;
+    };
+    let Some(key): Option<ItemKey> = host.item_key(&ident) else {
+        return false;
+    };
+    for slot in items.iter_mut().skip(start) {
+        if count == 0 {
+            break;
+        }
+        if let Some(existing) = slot.as_mut()
+            && existing.item().id(host) == item_id
+            && existing.count() < 64
+        {
+            let room = 64 - existing.count();
+            let add = room.min(count);
+            let _ = existing.set_count(existing.count() + add);
+            count -= add;
+        }
+    }
+    for slot in items.iter_mut().skip(start) {
+        if count == 0 {
+            break;
+        }
+        if slot.is_none() {
+            let add = count.min(64);
+            if let Some(st) = ItemStack::new(key, add) {
+                *slot = Some(st);
+                count -= add;
+            } else {
+                break;
+            }
+        }
+    }
+    count == 0
+}
+
+fn export_down(host: &mut dyn ServerHost, entity: mod_api::BlockEntityRef) {
+    let Some(pos) = entity.position(host) else {
+        return;
+    };
+    let data = entity.data_slots(host).unwrap_or_default();
+    if data.get(DATA_EXPORT_READY).copied().unwrap_or(0) == 0 {
+        return;
+    }
+    let Some(level) = entity.level(host) else {
+        return;
+    };
+    let below = [pos[0], pos[1] - 1, pos[2]];
+    let from = level.capability(host, &ITEMS, pos, Some(Direction::Down));
+    let to = level.capability(host, &ITEMS, below, Some(Direction::Up));
+    if let (Some(from_cap), Some(to_cap)) = (from, to) {
+        let _ = host.transaction(|host, tx| {
+            move_resources(host, &from_cap, &to_cap, |_| true, 64, tx)
+        });
+    }
+}
+
+// ===========================================================================
+// Mechanical Hammer (9-slot container transport; 3 active slots: 0 in, 1 hammer, 2 out)
+// ===========================================================================
+
+pub struct MechanicalHammerPart;
+
+#[mod_api::horizon_part]
+impl BlockPart for MechanicalHammerPart {
+    fn analog_output(&self, level: &dyn LevelHost, event: &mut AnalogOutputEvent) {
+        let p3 = [event.pos.x, event.pos.y, event.pos.z];
+        if let Some(nbt) = level.block_entity_data_at(p3) {
+            let p = match nbt.get(&NBT_PROGRESS.into()) {
+                Some(Tag::Int(n)) => *n,
+                _ => 0,
+            };
+            event.output =
+                ((p.max(0) as i64 * 15) / MECH_HAMMER_TOTAL_PROGRESS as i64).clamp(0, 15) as i32;
+        }
+    }
+
+    fn use_without_item(
+        &self,
+        host: &mut dyn ServerHost,
+        event: &mut UseWithoutItemEvent<'_>,
+    ) -> Option<InteractionResult> {
+        let player = host.player(event.click.player)?;
+        let level = player.level(host)?;
+        let be = host.block_entity(level, event.click.pos)?;
+        let _ = player.open_menu(host, be);
+        Some(InteractionResult::Consume)
+    }
+
+    fn use_item_on(
+        &self,
+        host: &mut dyn ServerHost,
+        event: &mut UseItemOnEvent<'_>,
+    ) -> Option<InteractionResult> {
+        let player = host.player(event.click.player)?;
+        let level = player.level(host)?;
+        let be = host.block_entity(level, event.click.pos)?;
+        let _ = player.open_menu(host, be);
+        Some(InteractionResult::Consume)
+    }
+}
+
+#[mod_api::horizon_part]
+impl BlockEntityPart for MechanicalHammerPart {
+    fn block_entity_ticks(&self, _host: &dyn Host, event: &mut BlockEntityTicksEvent<'_>) {
+        event.ticks = true;
+    }
+
+    fn block_entity_tick(&self, host: &mut dyn ServerHost, event: &mut BlockEntityTickEvent<'_>) {
+        let cfg = current_config();
+        ensure_items(&mut event.entity.items, 9);
+        ensure_data(&mut event.entity.data);
+
+        let max_e = cfg.mechanical_hammer_energy_storage as i32;
+        event.entity.data[DATA_MAX_ENERGY] = max_e;
+        event.entity.data[DATA_MAX_PROGRESS] = MECH_HAMMER_TOTAL_PROGRESS;
+        event.entity.data[DATA_EXPORT_READY] = 0;
+
+        let mode = event.entity.data[DATA_REDSTONE_MODE].clamp(0, 2) as u8;
+        if !redstone_allows(mode, false) {
+            return;
+        }
+
+        let input_id = event.entity.items[0].as_ref().map(|s| s.item().id(host));
+        let Some(in_id) = input_id.as_deref() else {
+            event.entity.data[DATA_PROGRESS] = 0;
+            return;
+        };
+        let Some((res_id, res_spec)) =
+            find_hammer_recipe(in_id).or_else(|| find_compressed_hammer_recipe(in_id))
+        else {
+            event.entity.data[DATA_PROGRESS] = 0;
+            return;
+        };
+
+        let (hammer_ok, eff) = match event.entity.items[1].as_ref() {
+            Some(h) => {
+                let hid = h.item().id(host);
+                let ok = is_hammer_id(&hid) || is_compressed_hammer_id(&hid);
+                let e = if ok {
+                    enchant_level(host, Some(h), "minecraft:efficiency")
+                } else {
+                    0
+                };
+                (ok, e)
+            }
+            None => (false, 0),
+        };
+        if !hammer_ok {
+            return;
+        }
+
+        let energy = event.entity.data[DATA_ENERGY];
+        let cost = cfg.mechanical_hammer_energy_consumption as i32;
+        if energy < cost {
+            return;
+        }
+        event.entity.data[DATA_ENERGY] = (energy - cost).max(0);
+
+        let step = ((MECH_HAMMER_PROGRESS_INTERVAL as f32)
+            * (1.0 + eff as f32 * EFFICIENCY_PER_LEVEL))
+            .round() as i32;
+        let next_p = event.entity.data[DATA_PROGRESS] + step;
+        if next_p >= MECH_HAMMER_TOTAL_PROGRESS {
+            let mut rng = Rng::new(
+                (event.pos[0] as u64).wrapping_mul(131)
+                    ^ (event.pos[2] as u64).wrapping_mul(977)
+                    ^ (energy as u64),
+            );
+            let qty = roll_amount(res_spec, &mut rng).max(1);
+            if insert_stack_into_range(
+                host,
+                &mut event.entity.items[..MECH_HAMMER_SLOTS],
+                2,
+                res_id,
+                qty,
+            ) {
+                if let Some(in_s) = event.entity.items[0].as_mut() {
+                    if in_s.count() <= 1 {
+                        event.entity.items[0] = None;
+                    } else {
+                        let _ = in_s.set_count(in_s.count() - 1);
+                    }
+                }
+                event.entity.data[DATA_PROGRESS] = 0;
+                event.entity.data[DATA_EXPORT_READY] = 1;
+            } else {
+                event.entity.data[DATA_PROGRESS] = MECH_HAMMER_TOTAL_PROGRESS;
+            }
+        } else {
+            event.entity.data[DATA_PROGRESS] = next_p;
+        }
+
+        if event.entity.items[2].is_some() {
+            event.entity.data[DATA_EXPORT_READY] = 1;
+        }
+    }
+
+    fn block_entity_tick_post(
+        &self,
+        host: &mut dyn ServerHost,
+        event: &mut BlockEntityTickPostEvent<'_>,
+    ) {
+        export_down(host, event.entity);
+    }
+
+    fn screen(&self, _host: &dyn Host, _event: &mut ScreenEvent<'_>) -> Option<Screen> {
+        let mut slots = vec![None; 9];
+        slots[0] = Some([56.0, 35.0]); // input
+        slots[1] = Some([80.0, 56.0]); // hammer
+        slots[2] = Some([116.0, 35.0]); // output
+        Some(Screen {
+            width: 176.0,
+            height: 166.0,
+            slots,
+            inventory_y: 84.0,
+            inventory_x: 8.0,
+            own_labels: true,
+            own_background: false,
+            recipe_book: None,
+            recipe_book_toggle: None,
+        })
+    }
+
+    fn screen_draw(&self, _host: &dyn ClientHost, event: &mut ScreenDrawEvent<'_>) {
+        let [ox, oy] = event.origin;
+        event
+            .draw
+            .text("Mechanical Hammer", [ox + 8.0, oy + 6.0], 0xFF40_4040, false);
+        event
+            .draw
+            .text("Inventory", [ox + 8.0, oy + 72.0], 0xFF40_4040, false);
+
+        let energy = event.data.get(DATA_ENERGY).copied().unwrap_or(0);
+        let max_e = event
+            .data
+            .get(DATA_MAX_ENERGY)
+            .copied()
+            .unwrap_or(40_000)
+            .max(1);
+        let e_frac = (energy as f32 / max_e as f32).clamp(0.0, 1.0);
+        event
+            .draw
+            .fill([ox + 15.0, oy + 19.0, 14.0, 48.0], 0xFF37_3737);
+        event
+            .draw
+            .fill([ox + 16.0, oy + 20.0, 12.0, 46.0], 0xFF1E_1E1E);
+        let eh = (46.0 * e_frac).round();
+        if eh > 0.0 {
+            event
+                .draw
+                .fill([ox + 16.0, oy + 20.0 + (46.0 - eh), 12.0, eh], 0xFFE5_3935);
+        }
+
+        let p = event.data.get(DATA_PROGRESS).copied().unwrap_or(0);
+        let mp = event
+            .data
+            .get(DATA_MAX_PROGRESS)
+            .copied()
+            .unwrap_or(MECH_HAMMER_TOTAL_PROGRESS)
+            .max(1);
+        let p_frac = (p as f32 / mp as f32).clamp(0.0, 1.0);
+        event
+            .draw
+            .fill([ox + 79.0, oy + 36.0, 30.0, 14.0], 0xFF37_3737);
+        event
+            .draw
+            .fill([ox + 80.0, oy + 37.0, 28.0, 12.0], 0xFF1E_1E1E);
+        let pw = (28.0 * p_frac).round();
+        if pw > 0.0 {
+            event
+                .draw
+                .fill([ox + 80.0, oy + 37.0, pw, 12.0], 0xFF4C_AF50);
+        }
+    }
+
+    fn screen_tooltip(&self, _host: &dyn ClientHost, event: &mut ScreenTooltipEvent<'_>) {
+        let [mx, my] = event.at;
+        if (15.0..=29.0).contains(&mx) && (19.0..=67.0).contains(&my) {
+            let energy = event.data.get(DATA_ENERGY).copied().unwrap_or(0);
+            let max_e = event.data.get(DATA_MAX_ENERGY).copied().unwrap_or(40_000);
+            event.lines.push(format!("{energy} / {max_e} FE"));
+        } else if (79.0..=109.0).contains(&mx) && (36.0..=50.0).contains(&my) {
+            let p = event.data.get(DATA_PROGRESS).copied().unwrap_or(0);
+            let mp = event
+                .data
+                .get(DATA_MAX_PROGRESS)
+                .copied()
+                .unwrap_or(MECH_HAMMER_TOTAL_PROGRESS)
+                .max(1);
+            let pct = (p as f32 / mp as f32 * 100.0).clamp(0.0, 100.0);
+            event.lines.push(format!("Progress: {pct:.0}%"));
+        }
+    }
+
+    fn menu_quick_move(&self, host: &mut dyn ServerHost, event: &mut MenuQuickMoveEvent<'_>) -> Flow {
+        if event.slot < event.container_slots {
+            return Flow::Continue;
+        }
+        ensure_items(&mut event.entity.items, 9);
+        let id = event.stack.item().id(host);
+        let target = if (is_hammer_id(&id) || is_compressed_hammer_id(&id))
+            && event.entity.items[1].is_none()
+        {
+            Some(1)
+        } else if (find_hammer_recipe(&id).is_some() || find_compressed_hammer_recipe(&id).is_some())
+            && event.entity.items[0].is_none()
+        {
+            Some(0)
+        } else {
+            None
+        };
+        if let Some(t) = target {
+            event.entity.items[t] = Some(event.stack.clone());
+            let _ = event.stack.set_count(0);
+            return Flow::Cancel;
+        }
+        Flow::Continue
+    }
+}
+
+// ===========================================================================
+// Mechanical Sieve (27-slot container transport; 22 active slots: 0 in, 1 mesh, 2..22 out)
+// ===========================================================================
+
+pub struct MechanicalSievePart;
+
+#[mod_api::horizon_part]
+impl BlockPart for MechanicalSievePart {
+    fn analog_output(&self, level: &dyn LevelHost, event: &mut AnalogOutputEvent) {
+        let p3 = [event.pos.x, event.pos.y, event.pos.z];
+        if let Some(nbt) = level.block_entity_data_at(p3) {
+            let p = match nbt.get(&NBT_PROGRESS.into()) {
+                Some(Tag::Int(n)) => *n,
+                _ => 0,
+            };
+            event.output = ((p * 15) / 1000).clamp(0, 15);
+        }
+    }
+
+    fn use_without_item(
+        &self,
+        host: &mut dyn ServerHost,
+        event: &mut UseWithoutItemEvent<'_>,
+    ) -> Option<InteractionResult> {
+        let player = host.player(event.click.player)?;
+        let level = player.level(host)?;
+        let be = host.block_entity(level, event.click.pos)?;
+        let _ = player.open_menu(host, be);
+        Some(InteractionResult::Consume)
+    }
+
+    fn use_item_on(
+        &self,
+        host: &mut dyn ServerHost,
+        event: &mut UseItemOnEvent<'_>,
+    ) -> Option<InteractionResult> {
+        let player = host.player(event.click.player)?;
+        let level = player.level(host)?;
+        let be = host.block_entity(level, event.click.pos)?;
+        let _ = player.open_menu(host, be);
+        Some(InteractionResult::Consume)
+    }
+}
+
+#[mod_api::horizon_part]
+impl BlockEntityPart for MechanicalSievePart {
+    fn block_entity_ticks(&self, _host: &dyn Host, event: &mut BlockEntityTicksEvent<'_>) {
+        event.ticks = true;
+    }
+
+    fn block_entity_tick(&self, host: &mut dyn ServerHost, event: &mut BlockEntityTickEvent<'_>) {
+        let cfg = current_config();
+        ensure_items(&mut event.entity.items, 27);
+        ensure_data(&mut event.entity.data);
+
+        let max_e = cfg.mechanical_sieve_energy_storage as i32;
+        event.entity.data[DATA_MAX_ENERGY] = max_e;
+        event.entity.data[DATA_MAX_PROGRESS] = 1000;
+        event.entity.data[DATA_EXPORT_READY] = 0;
+
+        let mode = event.entity.data[DATA_REDSTONE_MODE].clamp(0, 2) as u8;
+        if !redstone_allows(mode, false) {
+            return;
+        }
+        let mesh_id = event.entity.items[1].as_ref().map(|s| s.item().id(host));
+        let Some(mid) = mesh_id.as_deref().filter(|id| is_mesh_id(id)) else {
+            event.entity.data[DATA_PROGRESS] = 0;
+            return;
+        };
+        let input_id = event.entity.items[0].as_ref().map(|s| s.item().id(host));
+        let Some(in_id) = input_id.as_deref().filter(|id| has_sieve_recipes(mid, id, false)) else {
+            event.entity.data[DATA_PROGRESS] = 0;
+            return;
+        };
+
+        let energy = event.entity.data[DATA_ENERGY];
+        let cost = cfg.mechanical_sieve_energy_consumption as i32;
+        if energy < cost {
+            return;
+        }
+        event.entity.data[DATA_ENERGY] = (energy - cost).max(0);
+
+        let eff = enchant_level(host, event.entity.items[1].as_ref(), "minecraft:efficiency");
+        let fortune = enchant_level(host, event.entity.items[1].as_ref(), "minecraft:fortune");
+        let delta = MECHANICAL_SIEVE_INTERVAL * (1.0 + eff as f32 * EFFICIENCY_PER_LEVEL);
+        let next_p = (event.entity.data[DATA_PROGRESS] as f32 / 1000.0) + delta;
+
+        if next_p >= 0.99999 {
+            let mut rng = Rng::new(
+                (event.pos[0] as u64).wrapping_mul(313)
+                    ^ (event.pos[2] as u64).wrapping_mul(733)
+                    ^ (energy as u64),
+            );
+            let drops =
+                roll_sieve_drops(mid, in_id, false, fortune, cfg.limit_moss_sieve_drops, &mut rng);
+            let mut any_ok = drops.is_empty();
+            for (rid, qty) in drops {
+                if insert_stack_into_range(
+                    host,
+                    &mut event.entity.items[..MECH_SIEVE_SLOTS],
+                    2,
+                    rid,
+                    qty,
+                ) {
+                    any_ok = true;
+                }
+            }
+            if any_ok {
+                if let Some(in_s) = event.entity.items[0].as_mut() {
+                    if in_s.count() <= 1 {
+                        event.entity.items[0] = None;
+                    } else {
+                        let _ = in_s.set_count(in_s.count() - 1);
+                    }
+                }
+                event.entity.data[DATA_PROGRESS] = 0;
+                event.entity.data[DATA_EXPORT_READY] = 1;
+            } else {
+                event.entity.data[DATA_PROGRESS] = 1000;
+            }
+        } else {
+            event.entity.data[DATA_PROGRESS] = (next_p * 1000.0).round() as i32;
+        }
+
+        if event.entity.items[2..MECH_SIEVE_SLOTS]
+            .iter()
+            .any(Option::is_some)
+        {
+            event.entity.data[DATA_EXPORT_READY] = 1;
+        }
+    }
+
+    fn block_entity_tick_post(
+        &self,
+        host: &mut dyn ServerHost,
+        event: &mut BlockEntityTickPostEvent<'_>,
+    ) {
+        export_down(host, event.entity);
+    }
+
+    fn block_entity_submit(
+        &self,
+        host: &dyn ClientHost,
+        event: &mut BlockEntitySubmitEvent<'_>,
+    ) {
+        if let Ok(ident) = mod_api::Identifier::parse("exdeorum:string_mesh")
+            && let Some(ikey) = host.item_key(&ident)
+            && let Some(stack) = ItemStack::new(ikey, 1)
+            && event.entity.nbt.contains_key(&NBT_CONTENTS.into())
+        {
+            event.draw.push();
+            event.draw.translate([0.5, 0.72, 0.5]);
+            event.draw.rotate_about([1.0, 0.0, 0.0], 90.0, [0.0, 0.0, 0.0]);
+            event.draw.scale([0.8, 0.8, 0.08]);
+            let _ = event
+                .draw
+                .item(&stack, ItemDisplayContext::Fixed, None, 0);
+            event.draw.pop();
+        }
+        event.draw.keep();
+    }
+
+    fn screen(&self, _host: &dyn Host, _event: &mut ScreenEvent<'_>) -> Option<Screen> {
+        let mut slots = vec![None; 27];
+        slots[0] = Some([28.0, 24.0]); // input
+        slots[1] = Some([28.0, 52.0]); // mesh
+        for idx in 0..20 {
+            let col = (idx % 5) as f32;
+            let row = (idx / 5) as f32;
+            slots[2 + idx] = Some([72.0 + col * 18.0, 14.0 + row * 18.0]);
+        }
+        Some(Screen {
+            width: 176.0,
+            height: 186.0,
+            slots,
+            inventory_y: 104.0,
+            inventory_x: 8.0,
+            own_labels: true,
+            own_background: false,
+            recipe_book: None,
+            recipe_book_toggle: None,
+        })
+    }
+
+    fn screen_draw(&self, _host: &dyn ClientHost, event: &mut ScreenDrawEvent<'_>) {
+        let [ox, oy] = event.origin;
+        event
+            .draw
+            .text("Mech. Sieve", [ox + 8.0, oy + 6.0], 0xFF40_4040, false);
+        event
+            .draw
+            .text("Inventory", [ox + 8.0, oy + 92.0], 0xFF40_4040, false);
+
+        let energy = event.data.get(DATA_ENERGY).copied().unwrap_or(0);
+        let max_e = event
+            .data
+            .get(DATA_MAX_ENERGY)
+            .copied()
+            .unwrap_or(40_000)
+            .max(1);
+        let e_frac = (energy as f32 / max_e as f32).clamp(0.0, 1.0);
+        event
+            .draw
+            .fill([ox + 8.0, oy + 22.0, 12.0, 48.0], 0xFF37_3737);
+        event
+            .draw
+            .fill([ox + 9.0, oy + 23.0, 10.0, 46.0], 0xFF1E_1E1E);
+        let eh = (46.0 * e_frac).round();
+        if eh > 0.0 {
+            event
+                .draw
+                .fill([ox + 9.0, oy + 23.0 + (46.0 - eh), 10.0, eh], 0xFFE5_3935);
+        }
+
+        let p = event.data.get(DATA_PROGRESS).copied().unwrap_or(0);
+        let p_frac = (p as f32 / 1000.0).clamp(0.0, 1.0);
+        event
+            .draw
+            .fill([ox + 49.0, oy + 40.0, 20.0, 12.0], 0xFF37_3737);
+        event
+            .draw
+            .fill([ox + 50.0, oy + 41.0, 18.0, 10.0], 0xFF1E_1E1E);
+        let pw = (18.0 * p_frac).round();
+        if pw > 0.0 {
+            event
+                .draw
+                .fill([ox + 50.0, oy + 41.0, pw, 10.0], 0xFF4C_AF50);
+        }
+    }
+
+    fn screen_tooltip(&self, _host: &dyn ClientHost, event: &mut ScreenTooltipEvent<'_>) {
+        let [mx, my] = event.at;
+        if (8.0..=20.0).contains(&mx) && (22.0..=70.0).contains(&my) {
+            let energy = event.data.get(DATA_ENERGY).copied().unwrap_or(0);
+            let max_e = event.data.get(DATA_MAX_ENERGY).copied().unwrap_or(40_000);
+            event.lines.push(format!("{energy} / {max_e} FE"));
+        } else if (49.0..=69.0).contains(&mx) && (40.0..=52.0).contains(&my) {
+            let p = event.data.get(DATA_PROGRESS).copied().unwrap_or(0);
+            event.lines.push(format!("Progress: {}%", (p / 10).clamp(0, 100)));
+        }
+    }
+
+    fn menu_quick_move(&self, host: &mut dyn ServerHost, event: &mut MenuQuickMoveEvent<'_>) -> Flow {
+        if event.slot < event.container_slots {
+            return Flow::Continue;
+        }
+        ensure_items(&mut event.entity.items, 27);
+        let id = event.stack.item().id(host);
+        let target = if is_mesh_id(&id) && event.entity.items[1].is_none() {
+            Some(1)
+        } else if event.entity.items[1]
+            .as_ref()
+            .is_some_and(|m| has_sieve_recipes(&m.item().id(host), &id, false))
+            && event.entity.items[0].is_none()
+        {
+            Some(0)
+        } else {
+            None
+        };
+        if let Some(t) = target {
+            event.entity.items[t] = Some(event.stack.clone());
+            let _ = event.stack.set_count(0);
+            return Flow::Cancel;
+        }
+        Flow::Continue
+    }
+}
+
+// ===========================================================================
+// Infested Leaves (spreads to adjacent vanilla leaves every 40 ticks >= 9600)
+// ===========================================================================
+
+pub struct InfestedLeavesPart;
+
+#[mod_api::horizon_part]
+impl BlockPart for InfestedLeavesPart {}
+
+#[mod_api::horizon_part]
+impl BlockEntityPart for InfestedLeavesPart {
+    fn block_entity_ticks(&self, _host: &dyn Host, event: &mut BlockEntityTicksEvent<'_>) {
+        event.ticks = true;
+    }
+
+    fn block_entity_tick(&self, host: &mut dyn ServerHost, event: &mut BlockEntityTickEvent<'_>) {
+        let progress = match event.entity.nbt.get(&NBT_PROGRESS.into()) {
+            Some(Tag::Int(n)) => (*n).max(0) as u16,
+            _ => 0,
+        };
+        let next_p = (progress + INFESTED_PROGRESS_INTERVAL).min(INFESTED_MAX_PROGRESS);
+        if next_p != progress {
+            event
+                .entity
+                .nbt
+                .insert(NBT_PROGRESS.into(), Tag::Int(i32::from(next_p)));
+        }
+        if next_p >= INFESTED_SPREAD_THRESHOLD {
+            let timer = match event.entity.nbt.get(&NBT_SPREAD_TIMER.into()) {
+                Some(Tag::Int(n)) => *n,
+                _ => 0,
+            } + 1;
+            if timer >= INFESTED_SPREAD_INTERVAL as i32 {
+                event
+                    .entity
+                    .nbt
+                    .insert(NBT_SPREAD_TIMER.into(), Tag::Int(0));
+                let pos = event.pos;
+                let dim = host.dimension();
+                if let Some(level) = host.level(dim) {
+                    let mut rng = Rng::new(
+                        (level.game_time(host).unwrap_or(0) as u64)
+                            ^ (pos[0] as u64).wrapping_mul(73)
+                            ^ (pos[2] as u64).wrapping_mul(151),
+                    );
+                    let ox = rng.next_range_u32(3) as i32 - 1;
+                    let oy = rng.next_range_u32(3) as i32 - 1;
+                    let oz = rng.next_range_u32(3) as i32 - 1;
+                    let tpos = [pos[0] + ox, pos[1] + oy, pos[2] + oz];
+                    if let Some(blk) = level.block(host, tpos) {
+                        let bid = blk.id(host);
+                        if bid.ends_with("_leaves")
+                            && bid != "exdeorum:infested_leaves"
+                            && let Some(inf_key) = host.block_key("exdeorum:infested_leaves")
+                            && let Some(inf_state) = host.block_state_default(inf_key)
+                        {
+                            let _ = level.set_block(host, tpos, inf_state, BlockUpdateFlags::CLIENTS);
+                        }
+                    }
+                }
+            } else {
+                event
+                    .entity
+                    .nbt
+                    .insert(NBT_SPREAD_TIMER.into(), Tag::Int(timer));
+            }
+        }
+        let _ = REDSTONE_IGNORE;
+    }
+
+    fn block_entity_update_tag(&self, event: &mut BlockEntityUpdateTagEvent<'_>) -> Option<Compound> {
+        let mut tag = Compound::new();
+        let p = match event.entity.nbt.get(&NBT_PROGRESS.into()) {
+            Some(Tag::Int(n)) => *n,
+            _ => 0,
+        };
+        tag.insert(NBT_PROGRESS.into(), Tag::Int(p));
+        Some(tag)
+    }
+}
+
+// ===========================================================================
+// End Cake (eat to teleport to End; refill slices with Eyes of Ender)
+// ===========================================================================
+
+pub struct EndCakePart;
+
+#[mod_api::horizon_part]
+impl BlockPart for EndCakePart {
+    fn use_without_item(
+        &self,
+        host: &mut dyn ServerHost,
+        event: &mut UseWithoutItemEvent<'_>,
+    ) -> Option<InteractionResult> {
+        Self::handle_use(host, event.click)
+    }
+
+    fn use_item_on(
+        &self,
+        host: &mut dyn ServerHost,
+        event: &mut UseItemOnEvent<'_>,
+    ) -> Option<InteractionResult> {
+        Self::handle_use(host, event.click)
+    }
+}
+
+impl EndCakePart {
+    fn handle_use(
+        host: &mut dyn ServerHost,
+        click: &BlockClick<'_>,
+    ) -> Option<InteractionResult> {
+        let player = host.player(click.player)?;
+        let level = player.level(host)?;
+        let pos = click.pos;
+        let held_id = click.stack.as_ref().map(|s| s.item().id(host));
+        let is_creative = player.game_mode(host) == Some(GameMode::Creative);
+        let at = [pos[0] as f64 + 0.5, pos[1] as f64 + 0.5, pos[2] as f64 + 0.5];
+
+        if held_id.as_deref() == Some("minecraft:ender_eye") {
+            level.play_sound(
+                host,
+                "minecraft:entity.enderman.teleport",
+                at,
+                SoundSource::Blocks,
+                0.7,
+                1.2,
+            );
+            if !is_creative
+                && let Some(hs) = click.stack.cloned()
+                && let Some(slot) = player.selected_slot(host)
+            {
+                let _ = player.set_inventory_slot(host, slot as u32, hs.shrink(1));
+            }
+            return Some(InteractionResult::Success);
+        }
+
+        level.play_sound(
+            host,
+            "minecraft:entity.enderman.teleport",
+            at,
+            SoundSource::Blocks,
+            1.0,
+            1.0,
+        );
+        level.level_event(host, 2003, pos, 0);
+        Some(InteractionResult::Success)
+    }
+}

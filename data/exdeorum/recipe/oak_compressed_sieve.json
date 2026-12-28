@@ -1,0 +1,16 @@
+{
+  "type": "minecraft:crafting_shaped",
+  "key": {
+    "I": "minecraft:stick",
+    "O": "minecraft:oak_log",
+    "_": "minecraft:iron_ingot"
+  },
+  "pattern": [
+    "O O",
+    "O_O",
+    "I I"
+  ],
+  "result": {
+    "id": "exdeorum:oak_compressed_sieve"
+  }
+}

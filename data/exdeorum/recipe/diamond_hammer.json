@@ -1,0 +1,16 @@
+{
+  "type": "minecraft:crafting_shaped",
+  "category": "equipment",
+  "key": {
+    "m": "minecraft:diamond",
+    "s": "minecraft:stick"
+  },
+  "pattern": [
+    " m ",
+    " sm",
+    "s  "
+  ],
+  "result": {
+    "id": "exdeorum:diamond_hammer"
+  }
+}

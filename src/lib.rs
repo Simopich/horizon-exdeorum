@@ -1,0 +1,550 @@
+//! Full sandboxed WebAssembly Rust/Horizon port of Ex Deorum 5.1 (`GPL-3.0-only`).
+//!
+//! Pure `horizon-mod-api` (no OS/FFI crates, no `[[native.mixin]]`) targeting
+//! Desktop (Windows / Linux / macOS), Android (ARM64 / Vulkan), and best-effort iOS.
+
+pub mod barrel;
+pub mod catalog;
+pub mod config;
+pub mod crucible;
+pub mod machines;
+pub mod recipe_data;
+pub mod rules;
+pub mod sieve;
+#[cfg(test)]
+mod rules_tests;
+
+use std::collections::{BTreeMap, HashMap};
+use std::sync::{OnceLock, RwLock};
+
+use mod_api::{
+    Block, BlockDropsEvent, BlockShapes, BlockUpdateFlags, BlocksEvent, Config, ConfigKind,
+    ConfigLoadingEvent, ConfigReloadingEvent, Flow, Hooks, HostSide, Identifier,
+    InteractionResult, Item, ItemDrop, ItemKey, ItemStack, ItemsEvent, LevelHost, ModContainer,
+    PlayerBreakSpeedEvent, PlayerDestroyedBlockEvent, RegisterConfigsEvent, Registrar,
+    RegistrationContext, ServerHost, SoundSource, UseItemOnBlockEvent,
+};
+
+use crate::barrel::BarrelPart;
+use crate::catalog::{
+    BLOCK_PATHS, NON_BLOCK_ITEM_PATHS, block_base_template, block_hardness, is_barrel_path,
+    is_compressed_hammer_id, is_compressed_sieve_path, is_crook_id, is_hammer_id, is_sieve_path,
+    is_water_crucible_path, tool_durability, watering_can_capacity, watering_can_radius,
+};
+use crate::config::{DEFAULT_CONFIG_TOML, GameplayConfig};
+use crate::crucible::CruciblePart;
+use crate::machines::{EndCakePart, InfestedLeavesPart, MechanicalHammerPart, MechanicalSievePart};
+use crate::rules::{
+    Rng, find_compressed_hammer_recipe, find_crook_drops, find_hammer_recipe, roll_amount,
+};
+use crate::sieve::{NBT_MESH, SievePart};
+
+static CONFIG: RwLock<Option<GameplayConfig>> = RwLock::new(None);
+static ITEM_ID_BY_KEY: OnceLock<HashMap<ItemKey, String>> = OnceLock::new();
+static ITEM_KEY_BY_ID: OnceLock<BTreeMap<String, ItemKey>> = OnceLock::new();
+
+fn lookup_cached_item_key(id: &str) -> Option<ItemKey> {
+    ITEM_KEY_BY_ID.get()?.get(id).copied()
+}
+
+fn lookup_cached_item_id(key: ItemKey) -> Option<&'static str> {
+    ITEM_ID_BY_KEY.get()?.get(&key).map(String::as_str)
+}
+
+fn host_item_key(host: &dyn mod_api::Host, id: &str) -> Option<ItemKey> {
+    let ident = Identifier::parse(id).ok()?;
+    host.item_key(&ident)
+}
+
+pub fn current_config() -> GameplayConfig {
+    CONFIG
+        .read()
+        .ok()
+        .and_then(|g| g.clone())
+        .unwrap_or_default()
+}
+
+pub fn apply_config_text(text: &str) {
+    let parsed = GameplayConfig::parse(text);
+    if let Ok(mut g) = CONFIG.write() {
+        *g = Some(parsed);
+    }
+}
+
+/// Exact shapes translated from decompiled Java classes.
+const SIEVE_SHAPE: &[[f64; 6]] = &[
+    [0.0, 0.6875, 0.0, 1.0, 1.0, 1.0],
+    [0.0625, 0.0, 0.0625, 0.125, 0.6875, 0.125],
+    [0.875, 0.0, 0.0625, 0.9375, 0.6875, 0.125],
+    [0.0625, 0.0, 0.875, 0.125, 0.6875, 0.9375],
+    [0.875, 0.0, 0.875, 0.9375, 0.6875, 0.9375],
+];
+const BARREL_SHAPE: [f64; 6] = [0.0625, 0.0, 0.0625, 0.9375, 1.0, 0.9375];
+const END_CAKE_SHAPE: [f64; 6] = [0.0625, 0.0, 0.0625, 0.9375, 0.5, 0.9375];
+
+#[derive(Default)]
+pub struct ExDeorum;
+
+#[mod_api::horizon_mod]
+impl Hooks for ExDeorum {
+    fn register(&self, r: &mut dyn Registrar, _cx: &RegistrationContext) {
+        let mut sieve_ids = Vec::new();
+        let mut barrel_ids = Vec::new();
+        let mut crucible_ids = Vec::new();
+
+        for p in BLOCK_PATHS {
+            let full = format!("exdeorum:{p}");
+            if is_sieve_path(p) || is_compressed_sieve_path(p) {
+                sieve_ids.push(full);
+            } else if is_barrel_path(p) {
+                barrel_ids.push(full);
+            } else if is_water_crucible_path(p) || *p == "porcelain_crucible" {
+                crucible_ids.push(full);
+            }
+        }
+
+        let sieve_refs: Vec<&str> = sieve_ids.iter().map(String::as_str).collect();
+        let sieve_be = r.block_entity_type("sieve").blocks(&sieve_refs).build();
+        let _ = r.block_entity_part(&sieve_be, SievePart);
+
+        let barrel_refs: Vec<&str> = barrel_ids.iter().map(String::as_str).collect();
+        let barrel_be = r.block_entity_type("barrel").blocks(&barrel_refs).build();
+        let _ = r.block_entity_part(&barrel_be, BarrelPart);
+
+        let crucible_refs: Vec<&str> = crucible_ids.iter().map(String::as_str).collect();
+        let crucible_be = r
+            .block_entity_type("crucible")
+            .blocks(&crucible_refs)
+            .build();
+        let _ = r.block_entity_part(&crucible_be, CruciblePart);
+
+        let infested_be = r
+            .block_entity_type("infested_leaves")
+            .blocks(&["exdeorum:infested_leaves"])
+            .build();
+        let _ = r.block_entity_part(&infested_be, InfestedLeavesPart);
+
+        let mh_be = r
+            .block_entity_type("mechanical_hammer")
+            .blocks(&["exdeorum:mechanical_hammer"])
+            .build();
+        let _ = r.block_entity_part(&mh_be, MechanicalHammerPart);
+        let mh_key = r.block_key("exdeorum:mechanical_hammer");
+        r.block_container(
+            &mh_key,
+            ModContainer {
+                slots: 9,
+                faces: [vec![2], vec![0], vec![0], vec![0], vec![0], vec![0]],
+                inputs: vec![0, 1],
+                outputs: vec![2],
+                menu: Some("minecraft:generic_9x1".to_owned()),
+            },
+        );
+
+        let ms_be = r
+            .block_entity_type("mechanical_sieve")
+            .blocks(&["exdeorum:mechanical_sieve"])
+            .build();
+        let _ = r.block_entity_part(&ms_be, MechanicalSievePart);
+        let ms_key = r.block_key("exdeorum:mechanical_sieve");
+        let ms_outputs: Vec<usize> = (2..22).collect();
+        r.block_container(
+            &ms_key,
+            ModContainer {
+                slots: 27,
+                faces: [
+                    ms_outputs.clone(),
+                    vec![0],
+                    vec![0],
+                    vec![0],
+                    vec![0],
+                    vec![0],
+                ],
+                inputs: vec![0, 1],
+                outputs: ms_outputs,
+                menu: Some("minecraft:generic_9x3".to_owned()),
+            },
+        );
+
+        let end_cake_key = r.block_key("exdeorum:end_cake");
+        r.block_part(end_cake_key, EndCakePart);
+
+        // Pre-cache item keys for zero-host-call lookups inside `block_drops`.
+        let mut by_key = HashMap::new();
+        let mut by_id = BTreeMap::new();
+        let mut cache_item = |id: &str| {
+            let k = r.item_key(id);
+            by_key.insert(k, id.to_owned());
+            by_id.insert(id.to_owned(), k);
+        };
+        for p in NON_BLOCK_ITEM_PATHS {
+            cache_item(&format!("exdeorum:{p}"));
+        }
+        for id in [
+            "exdeorum:dust",
+            "exdeorum:crushed_blackstone",
+            "exdeorum:crushed_deepslate",
+            "exdeorum:crushed_end_stone",
+            "exdeorum:crushed_netherrack",
+            "exdeorum:silkworm",
+            "minecraft:string",
+            "minecraft:gravel",
+            "minecraft:sand",
+            "minecraft:red_sand",
+            "minecraft:basalt",
+            "minecraft:cobblestone",
+            "minecraft:cobbled_deepslate",
+            "minecraft:soul_sand",
+            "minecraft:clay",
+            "minecraft:dirt",
+            "minecraft:oak_sapling",
+            "minecraft:spruce_sapling",
+            "minecraft:birch_sapling",
+            "minecraft:jungle_sapling",
+            "minecraft:acacia_sapling",
+            "minecraft:dark_oak_sapling",
+            "minecraft:mangrove_propagule",
+            "minecraft:cherry_sapling",
+            "minecraft:pale_oak_sapling",
+        ] {
+            cache_item(id);
+        }
+        let _ = ITEM_ID_BY_KEY.set(by_key);
+        let _ = ITEM_KEY_BY_ID.set(by_id);
+    }
+
+    fn blocks(&self, _cx: &RegistrationContext, event: &mut BlocksEvent<'_>) {
+        let sieve_shape = BlockShapes {
+            properties: Vec::new(),
+            values: BTreeMap::new(),
+            default: Some(SIEVE_SHAPE.to_vec()),
+        };
+        let barrel_shape = BlockShapes {
+            properties: Vec::new(),
+            values: BTreeMap::new(),
+            default: Some(vec![BARREL_SHAPE]),
+        };
+        let end_cake_shape = BlockShapes {
+            properties: Vec::new(),
+            values: BTreeMap::new(),
+            default: Some(vec![END_CAKE_SHAPE]),
+        };
+
+        for path in BLOCK_PATHS {
+            let mut block = Block::new(format!("exdeorum:{path}"), block_base_template(path));
+            block.properties.hardness = Some(block_hardness(path));
+            block.properties.explosion_resistance = Some(if path.starts_with("mechanical_") {
+                1200.0
+            } else {
+                3.0
+            });
+            if is_sieve_path(path) || is_compressed_sieve_path(path) || *path == "mechanical_sieve" {
+                block.properties.occludes = Some(false);
+                block.shapes = Some(sieve_shape.clone());
+                block.collision_shapes = Some(sieve_shape.clone());
+            } else if is_barrel_path(path) {
+                block.properties.occludes = Some(false);
+                block.shapes = Some(barrel_shape.clone());
+                block.collision_shapes = Some(barrel_shape.clone());
+            } else if is_water_crucible_path(path)
+                || *path == "porcelain_crucible"
+                || *path == "unfired_porcelain_crucible"
+            {
+                block.properties.occludes = Some(false);
+            } else if *path == "end_cake" {
+                block.properties.occludes = Some(false);
+                block.shapes = Some(end_cake_shape.clone());
+                block.collision_shapes = Some(end_cake_shape.clone());
+            } else if *path == "infested_leaves" {
+                block.properties.occludes = Some(false);
+            } else if *path == "witch_water" {
+                block.item = false;
+                block.properties.occludes = Some(false);
+            }
+            event.blocks.push(block);
+        }
+    }
+
+    fn items(&self, _cx: &RegistrationContext, event: &mut ItemsEvent<'_>) {
+        for path in NON_BLOCK_ITEM_PATHS {
+            let full = format!("exdeorum:{path}");
+            let template = if is_crook_id(&full) {
+                "minecraft:wooden_hoe"
+            } else if is_hammer_id(&full) || is_compressed_hammer_id(&full) {
+                "minecraft:wooden_pickaxe"
+            } else if *path == "cooked_silkworm" {
+                "minecraft:cooked_cod"
+            } else if path.contains("bucket") {
+                "minecraft:bucket"
+            } else {
+                "minecraft:stick"
+            };
+            let mut item = Item::new(full.clone(), template);
+            if path.ends_with("_mesh") {
+                item.max_stack_size = Some(16);
+            } else if watering_can_capacity(&full).is_some()
+                || tool_durability(&full).is_some()
+                || path.contains("bucket")
+            {
+                item.max_stack_size = Some(1);
+            }
+            event.items.push(item);
+        }
+    }
+
+    fn block_drops(&self, level: &dyn LevelHost, event: &mut BlockDropsEvent<'_>) -> Flow {
+        let Some(block_id) = level.state_block(event.state).map(str::to_owned) else {
+            return Flow::Continue;
+        };
+        let tool_id = event.tool.and_then(|t| lookup_cached_item_id(t.item()));
+        let drop_pos = [
+            event.pos.x as f64 + 0.5,
+            event.pos.y as f64 + 0.5,
+            event.pos.z as f64 + 0.5,
+        ];
+
+        // 1. Infested leaves drop string scaled by infestation progress.
+        if block_id == "exdeorum:infested_leaves" {
+            let mut rng = Rng::new(
+                (event.pos.x as u64).wrapping_mul(31)
+                    ^ (event.pos.y as u64).wrapping_mul(17)
+                    ^ (event.pos.z as u64).wrapping_mul(997),
+            );
+            let is_crook = tool_id.is_some_and(is_crook_id);
+            let count = if is_crook {
+                2 + rng.next_range_u32(3)
+            } else {
+                1 + rng.next_range_u32(2)
+            };
+            if let Some(sk) = lookup_cached_item_key("minecraft:string")
+                && let Some(stack) = ItemStack::new(sk, count)
+            {
+                event.drops.clear();
+                event
+                    .drops
+                    .push(ItemDrop::new(stack, drop_pos, [0.0, 0.2, 0.0], 10));
+            }
+            return Flow::Continue;
+        }
+
+        let Some(tid) = tool_id else {
+            return Flow::Continue;
+        };
+
+        // 2. Hammers & Compressed Hammers replace crushed block drops.
+        let hammer_match = if is_compressed_hammer_id(tid) {
+            find_compressed_hammer_recipe(&block_id)
+        } else if is_hammer_id(tid) {
+            find_hammer_recipe(&block_id)
+        } else {
+            None
+        };
+        if let Some((result_id, spec)) = hammer_match {
+            let mut rng = Rng::new(
+                (event.pos.x as u64).wrapping_mul(131)
+                    ^ (event.pos.y as u64).wrapping_mul(19)
+                    ^ (event.pos.z as u64).wrapping_mul(733),
+            );
+            let count = roll_amount(spec, &mut rng).max(1);
+            if let Some(rk) = lookup_cached_item_key(result_id)
+                && let Some(stack) = ItemStack::new(rk, count)
+            {
+                event.drops.clear();
+                event
+                    .drops
+                    .push(ItemDrop::new(stack, drop_pos, [0.0, 0.2, 0.0], 10));
+            }
+            return Flow::Continue;
+        }
+
+        // 3. Crooks add bonus silkworm & sapling drops when breaking leaves.
+        if is_crook_id(tid) {
+            let bonus = find_crook_drops(&block_id);
+            if !bonus.is_empty() {
+                let mult = if tid == "exdeorum:bone_crook" {
+                    2.0
+                } else {
+                    1.0
+                };
+                let mut rng = Rng::new(
+                    (event.pos.x as u64).wrapping_mul(53)
+                        ^ (event.pos.y as u64).wrapping_mul(71)
+                        ^ (event.pos.z as u64).wrapping_mul(311),
+                );
+                for (chance, drop_id) in bonus {
+                    if rng.next_f32() < (chance * mult).min(1.0)
+                        && let Some(dk) = lookup_cached_item_key(drop_id)
+                        && let Some(stack) = ItemStack::new(dk, 1)
+                    {
+                        event
+                            .drops
+                            .push(ItemDrop::new(stack, drop_pos, [0.0, 0.2, 0.0], 10));
+                    }
+                }
+            }
+        }
+
+        Flow::Continue
+    }
+
+    fn player_destroyed_block(
+        &self,
+        host: &mut dyn ServerHost,
+        event: &mut PlayerDestroyedBlockEvent,
+    ) {
+        // Drop any installed mesh when a player breaks a sieve.
+        let Some(ref nbt) = event.block_entity else {
+            return;
+        };
+        let Some(mesh_id) = SievePart::nbt_str(nbt, NBT_MESH) else {
+            return;
+        };
+        let dim = host.dimension();
+        if let Some(level) = host.level(dim)
+            && let Some(mk) = host_item_key(host, &mesh_id)
+            && let Some(stack) = ItemStack::new(mk, 1)
+        {
+            let _ = level.pop_resource(host, event.pos, stack);
+        }
+    }
+
+    fn player_break_speed(&self, host: HostSide<'_>, event: &mut PlayerBreakSpeedEvent) -> Flow {
+        let HostSide::Server(sh) = host else {
+            return Flow::Continue;
+        };
+        let Some(player) = sh.player(u128::from(event.player)) else {
+            return Flow::Continue;
+        };
+        let Some(slot) = player.selected_slot(sh) else {
+            return Flow::Continue;
+        };
+        let Some(inv) = player.inventory_slots(sh) else {
+            return Flow::Continue;
+        };
+        let Some((_, held)) = inv.into_iter().find(|(i, _)| *i == slot as u32) else {
+            return Flow::Continue;
+        };
+        let hid = held.item().id(sh);
+        if is_crook_id(&hid) {
+            event.new_speed = event.original_speed.max(if hid == "exdeorum:bone_crook" {
+                4.0
+            } else {
+                2.0
+            });
+        } else if is_hammer_id(&hid) || is_compressed_hammer_id(&hid) {
+            event.new_speed = event.original_speed.max(3.5);
+        }
+        Flow::Continue
+    }
+
+    fn use_item_on_block(&self, host: HostSide<'_>, event: &mut UseItemOnBlockEvent<'_>) -> Flow {
+        let HostSide::Server(sh) = host else {
+            return Flow::Continue;
+        };
+        let Some(held) = event.click.stack.cloned() else {
+            return Flow::Continue;
+        };
+        let hid = held.item().id(sh);
+        let Some(player) = sh.player(event.click.player) else {
+            return Flow::Continue;
+        };
+        let Some(level) = player.level(sh) else {
+            return Flow::Continue;
+        };
+        let pos = event.click.pos;
+        let Some(target_block) = level.block(sh, pos) else {
+            return Flow::Continue;
+        };
+        let bid = target_block.id(sh);
+        let at = [pos[0] as f64 + 0.5, pos[1] as f64 + 0.5, pos[2] as f64 + 0.5];
+
+        // 1. Silkworm infests vanilla leaves.
+        if hid == "exdeorum:silkworm"
+            && bid.ends_with("_leaves")
+            && bid != "exdeorum:infested_leaves"
+            && let Some(inf_key) = sh.block_key("exdeorum:infested_leaves")
+            && let Some(inf_state) = sh.block_state_default(inf_key)
+        {
+            let _ = level.set_block(sh, pos, inf_state, BlockUpdateFlags::CLIENTS);
+            if let Some(slot) = player.selected_slot(sh) {
+                let _ = player.set_inventory_slot(sh, slot as u32, held.shrink(1));
+            }
+            level.play_sound(
+                sh,
+                "minecraft:entity.silverfish.ambient",
+                at,
+                SoundSource::Blocks,
+                0.7,
+                1.3,
+            );
+            *event.cancellation_result = InteractionResult::Success;
+            return Flow::Cancel;
+        }
+
+        // 2. Grass seeds / Mycelium spores / Nylium spores transform dirt or netherrack.
+        let transform = match (hid.as_str(), bid.as_str()) {
+            ("exdeorum:grass_seeds", "minecraft:dirt") => Some("minecraft:grass_block"),
+            ("exdeorum:mycelium_spores", "minecraft:dirt") => Some("minecraft:mycelium"),
+            ("exdeorum:warped_nylium_spores", "minecraft:netherrack") => {
+                Some("minecraft:warped_nylium")
+            }
+            ("exdeorum:crimson_nylium_spores", "minecraft:netherrack") => {
+                Some("minecraft:crimson_nylium")
+            }
+            _ => None,
+        };
+        if let Some(new_bid) = transform
+            && let Some(bk) = sh.block_key(new_bid)
+            && let Some(new_state) = sh.block_state_default(bk)
+        {
+            let _ = level.set_block(sh, pos, new_state, BlockUpdateFlags::CLIENTS);
+            if let Some(slot) = player.selected_slot(sh) {
+                let _ = player.set_inventory_slot(sh, slot as u32, held.shrink(1));
+            }
+            level.play_sound(
+                sh,
+                "minecraft:item.bone_meal.use",
+                at,
+                SoundSource::Blocks,
+                0.8,
+                1.0,
+            );
+            *event.cancellation_result = InteractionResult::Success;
+            return Flow::Cancel;
+        }
+
+        // 3. Watering cans emit splash particles & advance crop growth.
+        if watering_can_capacity(&hid).is_some() {
+            let radius = watering_can_radius(&hid);
+            for dx in -radius..=radius {
+                for dz in -radius..=radius {
+                    let p = [pos[0] + dx, pos[1], pos[2] + dz];
+                    level.level_event(sh, 2011, p, 8);
+                }
+            }
+            level.play_sound(sh, "minecraft:weather.rain", at, SoundSource::Blocks, 0.5, 1.3);
+            *event.cancellation_result = InteractionResult::Success;
+            return Flow::Cancel;
+        }
+
+        Flow::Continue
+    }
+
+    fn register_configs(&self, _host: HostSide, event: &mut RegisterConfigsEvent<'_>) {
+        event
+            .configs
+            .push(Config::new("exdeorum", ConfigKind::Server, DEFAULT_CONFIG_TOML));
+    }
+
+    fn config_loading(&self, _host: HostSide, event: &mut ConfigLoadingEvent<'_>) {
+        if event.config.mod_id == "exdeorum" {
+            apply_config_text(&event.config.text);
+        }
+    }
+
+    fn config_reloading(&self, _host: HostSide, event: &mut ConfigReloadingEvent<'_>) {
+        if event.config.mod_id == "exdeorum" {
+            apply_config_text(&event.config.text);
+        }
+    }
+}

@@ -1,0 +1,9 @@
+{
+  "type": "minecraft:smithing_transform",
+  "addition": "minecraft:netherite_ingot",
+  "base": "exdeorum:diamond_hammer",
+  "result": {
+    "id": "exdeorum:netherite_hammer"
+  },
+  "template": "minecraft:netherite_upgrade_smithing_template"
+}

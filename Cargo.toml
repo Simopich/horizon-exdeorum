@@ -1,0 +1,15 @@
+[package]
+name = "exdeorum"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-only"
+description = "Sandboxed WebAssembly Rust/Horizon port of Ex Deorum 5.1 (GPL-3.0-only) — Desktop, Android, and iOS-ready dual-target crate."
+
+[package.metadata.horizon]
+sdk = "32847fd831fbc510add5a2596e3350a8df2d0790"
+
+[dependencies]
+horizon-mod-api = { path = ".horizon/sdk/api/crates/horizon-mod-api" }
+
+[dev-dependencies]
+horizon-mod-api = { path = ".horizon/sdk/api/crates/horizon-mod-api", features = ["testing"] }
