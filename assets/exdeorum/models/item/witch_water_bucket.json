@@ -1,6 +1,7 @@
 {
   "parent": "item/generated",
   "textures": {
-    "layer0": "exdeorum:item/witch_water_bucket"
+    "layer0": "minecraft:item/bucket",
+    "layer1": "exdeorum:item/witch_water_bucket_fluid"
   }
 }
