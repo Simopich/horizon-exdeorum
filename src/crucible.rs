@@ -87,6 +87,48 @@ impl CruciblePart {
         }
     }
 
+    fn refresh_open_waila(nbt: &mut Compound, is_lava: bool) {
+        let mut lines = Vec::new();
+        let mut bars = Vec::new();
+
+        let solids = Self::nbt_i32(nbt, NBT_SOLIDS).clamp(0, CRUCIBLE_MAX_SOLIDS as i32);
+        let fluid_amt = Self::nbt_i32(nbt, NBT_FLUID_AMT).clamp(0, CRUCIBLE_MAX_FLUID as i32);
+        let solid_block = Self::nbt_str(nbt, NBT_SOLID_BLOCK).filter(|s| !s.is_empty());
+
+        if fluid_amt > 0 {
+            let (label, color) = if is_lava {
+                ("Lava", "#F97316")
+            } else {
+                ("Water", "#3B82F6")
+            };
+            bars.push(crate::waila::make_bar(
+                format!("{label}: {fluid_amt}/{CRUCIBLE_MAX_FLUID} mB"),
+                fluid_amt,
+                CRUCIBLE_MAX_FLUID as i32,
+                color,
+            ));
+        }
+
+        if solids > 0 {
+            let what = solid_block
+                .as_deref()
+                .map(crate::waila::humanize_id)
+                .unwrap_or_else(|| "Solids".to_owned());
+            bars.push(crate::waila::make_bar(
+                format!("{what}: {solids}/{CRUCIBLE_MAX_SOLIDS}"),
+                solids,
+                CRUCIBLE_MAX_SOLIDS as i32,
+                "#A1A1AA",
+            ));
+        }
+
+        if let Some(src) = solid_block {
+            lines.push(format!("Melting: {}", crate::waila::humanize_id(&src)));
+        }
+
+        crate::waila::apply_open_waila(nbt, lines, bars);
+    }
+
     fn sync_be(host: &mut dyn ServerHost, pos: [i32; 3]) {
         #[cfg(not(test))]
         host.block_entity_sync(pos);
@@ -120,6 +162,7 @@ impl CruciblePart {
         if (hid == "minecraft:bucket" || hid == "exdeorum:porcelain_bucket") && fluid_amt >= 1000 {
             let rem = fluid_amt - 1000;
             nbt.insert(NBT_FLUID_AMT.into(), Tag::Int(rem as i32));
+            Self::refresh_open_waila(&mut nbt, is_lava);
             let _ = be.replace_data(host, nbt);
             let out_bucket = match (hid.as_str(), is_lava) {
                 ("minecraft:bucket", true) => "minecraft:lava_bucket",
@@ -150,6 +193,7 @@ impl CruciblePart {
         {
             let rem = fluid_amt - BARREL_WATER_BOTTLE_MB;
             nbt.insert(NBT_FLUID_AMT.into(), Tag::Int(rem as i32));
+            Self::refresh_open_waila(&mut nbt, is_lava);
             let _ = be.replace_data(host, nbt);
             if !is_creative
                 && let Some(hs) = held
@@ -194,6 +238,7 @@ impl CruciblePart {
                 fallback_block
             };
             Self::set_str(&mut nbt, NBT_SOLID_BLOCK, Some(display));
+            Self::refresh_open_waila(&mut nbt, is_lava);
             let _ = be.replace_data(host, nbt);
             if !is_creative
                 && let Some(hs) = held
@@ -303,6 +348,7 @@ impl BlockEntityPart for CruciblePart {
         }
 
         if changed {
+            Self::refresh_open_waila(&mut event.entity.nbt, is_lava);
             Self::sync_be(host, pos);
         }
     }

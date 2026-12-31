@@ -105,6 +105,58 @@ impl BarrelPart {
         }
     }
 
+    fn refresh_open_waila(nbt: &mut Compound) {
+        let mut lines = Vec::new();
+        let mut bars = Vec::new();
+
+        let fluid_code = Self::nbt_i32(nbt, NBT_FLUID) as u8;
+        let fluid_amt =
+            Self::nbt_i32(nbt, NBT_FLUID_AMT).clamp(0, BARREL_MAX_CAPACITY as i32);
+        if fluid_amt > 0 && fluid_code != FLUID_EMPTY {
+            let (label, color) = match fluid_code {
+                FLUID_WATER => ("Water", "#3B82F6"),
+                FLUID_LAVA => ("Lava", "#F97316"),
+                FLUID_WITCH_WATER => ("Witch Water", "#7E22CE"),
+                _ => ("Fluid", "#3B82F6"),
+            };
+            bars.push(crate::waila::make_bar(
+                format!("{label}: {fluid_amt}/{BARREL_MAX_CAPACITY} mB"),
+                fluid_amt,
+                BARREL_MAX_CAPACITY as i32,
+                color,
+            ));
+        }
+
+        let compost = Self::nbt_i32(nbt, NBT_COMPOST).clamp(0, BARREL_MAX_CAPACITY as i32);
+        if compost > 0 {
+            bars.push(crate::waila::make_bar(
+                format!("Compost: {compost}/{BARREL_MAX_CAPACITY}"),
+                compost,
+                BARREL_MAX_CAPACITY as i32,
+                "#8D6E63",
+            ));
+        }
+
+        let progress = Self::nbt_i32(nbt, NBT_PROGRESS).clamp(0, 1000);
+        if progress > 0 {
+            let pct = ((progress * 100) / 1000).clamp(0, 100);
+            bars.push(crate::waila::make_bar(
+                format!("Progress: {pct}%"),
+                progress,
+                1000,
+                "#4CAF50",
+            ));
+        }
+
+        if let Some(out_id) = Self::nbt_str(nbt, NBT_OUTPUT)
+            && !out_id.is_empty()
+        {
+            lines.push(format!("Output: {}", crate::waila::humanize_id(&out_id)));
+        }
+
+        crate::waila::apply_open_waila(nbt, lines, bars);
+    }
+
     fn sync_be(host: &mut dyn ServerHost, pos: [i32; 3]) {
         #[cfg(not(test))]
         host.block_entity_sync(pos);
@@ -160,6 +212,7 @@ impl BarrelPart {
             nbt.insert(NBT_COMPOST.into(), Tag::Int(0));
             nbt.insert(NBT_PROGRESS.into(), Tag::Int(0));
             nbt.insert(NBT_COLOR.into(), Tag::Int(0));
+            Self::refresh_open_waila(&mut nbt);
             let _ = be.replace_data(host, nbt);
             Self::give_or_drop(host, level, pos, &out_id, 1);
             level.play_sound(
@@ -192,6 +245,7 @@ impl BarrelPart {
                     nbt.insert(NBT_FLUID.into(), Tag::Int(add_code as i32));
                     nbt.insert(NBT_FLUID_AMT.into(), Tag::Int(BARREL_MAX_CAPACITY as i32));
                     nbt.insert(NBT_PROGRESS.into(), Tag::Int(0));
+                    Self::refresh_open_waila(&mut nbt);
                     let _ = be.replace_data(host, nbt);
                     if !is_creative
                         && let Some(ek) = Self::lookup_item_key(host, empty_ret)
@@ -218,6 +272,7 @@ impl BarrelPart {
                     }
                     nbt.insert(NBT_PROGRESS.into(), Tag::Int(0));
                     Self::set_str(&mut nbt, NBT_OUTPUT, Some(result_id));
+                    Self::refresh_open_waila(&mut nbt);
                     let _ = be.replace_data(host, nbt);
                     if consumes_add
                         && !is_creative
@@ -243,6 +298,7 @@ impl BarrelPart {
                 nbt.insert(NBT_FLUID.into(), Tag::Int(FLUID_EMPTY as i32));
                 nbt.insert(NBT_FLUID_AMT.into(), Tag::Int(0));
                 nbt.insert(NBT_PROGRESS.into(), Tag::Int(0));
+                Self::refresh_open_waila(&mut nbt);
                 let _ = be.replace_data(host, nbt);
                 if !is_creative
                     && let Some(fk) = Self::lookup_item_key(host, full_bucket)
@@ -266,6 +322,7 @@ impl BarrelPart {
                         NBT_FLUID_AMT.into(),
                         Tag::Int((fluid_amt + BARREL_WATER_BOTTLE_MB) as i32),
                     );
+                    Self::refresh_open_waila(&mut nbt);
                     let _ = be.replace_data(host, nbt);
                     if !is_creative
                         && let Some(gk) = Self::lookup_item_key(host, "minecraft:glass_bottle")
@@ -293,6 +350,7 @@ impl BarrelPart {
                 if rem == 0 {
                     nbt.insert(NBT_FLUID.into(), Tag::Int(FLUID_EMPTY as i32));
                 }
+                Self::refresh_open_waila(&mut nbt);
                 let _ = be.replace_data(host, nbt);
                 if !is_creative
                     && let Some(hs) = held.clone()
@@ -326,6 +384,7 @@ impl BarrelPart {
             }
             nbt.insert(NBT_PROGRESS.into(), Tag::Int(0));
             Self::set_str(&mut nbt, NBT_OUTPUT, Some(result_id));
+            Self::refresh_open_waila(&mut nbt);
             let _ = be.replace_data(host, nbt);
             if !is_creative
                 && let Some(hs) = held
@@ -364,6 +423,7 @@ impl BarrelPart {
             if new_compost >= BARREL_MAX_CAPACITY {
                 nbt.insert(NBT_PROGRESS.into(), Tag::Int(0));
             }
+            Self::refresh_open_waila(&mut nbt);
             let _ = be.replace_data(host, nbt);
             if !is_creative
                 && let Some(hs) = held
@@ -528,6 +588,7 @@ impl BlockEntityPart for BarrelPart {
         }
 
         if changed {
+            Self::refresh_open_waila(&mut event.entity.nbt);
             Self::sync_be(host, pos);
         }
     }

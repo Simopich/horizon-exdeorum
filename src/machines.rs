@@ -290,6 +290,60 @@ impl BlockPart for MechanicalHammerPart {
     }
 }
 
+fn refresh_machine_waila(
+    nbt: &mut Compound,
+    energy: i32,
+    max_energy: i32,
+    progress: i32,
+    max_progress: i32,
+    lines: Vec<String>,
+) {
+    let mut bars = Vec::with_capacity(2);
+    bars.push(crate::waila::make_bar(
+        format!("Energy: {energy}/{max_energy} FE"),
+        energy,
+        max_energy,
+        "#F59E0B",
+    ));
+    if progress > 0 && max_progress > 0 {
+        let pct = ((i64::from(progress) * 100) / i64::from(max_progress)).clamp(0, 100);
+        bars.push(crate::waila::make_bar(
+            format!("Progress: {pct}%"),
+            progress,
+            max_progress,
+            "#4CAF50",
+        ));
+    }
+    crate::waila::apply_open_waila(nbt, lines, bars);
+}
+
+fn refresh_infested_waila(nbt: &mut Compound, progress: u16) {
+    let pct = ((u32::from(progress) * 100) / u32::from(INFESTED_MAX_PROGRESS)).clamp(0, 100);
+    let mut lines = vec![format!("Progress: {pct}%")];
+    if progress >= INFESTED_MAX_PROGRESS {
+        lines.push("Output: String".to_owned());
+    }
+    let bars = vec![crate::waila::make_bar(
+        format!("Infesting: {pct}%"),
+        i32::from(progress),
+        i32::from(INFESTED_MAX_PROGRESS),
+        "#4CAF50",
+    )];
+    crate::waila::apply_open_waila(nbt, lines, bars);
+}
+
+fn refresh_end_cake_waila(nbt: &mut Compound, bites: i32) {
+    let left = (END_CAKE_MAX_BITES - bites.clamp(0, END_CAKE_MAX_BITES)).max(0);
+    let lines = vec![format!("Bites Left: {left}/{END_CAKE_MAX_BITES}")];
+    let bars = vec![crate::waila::make_bar(
+        format!("Bites: {left}/{END_CAKE_MAX_BITES}"),
+        left,
+        END_CAKE_MAX_BITES,
+        "#A855F7",
+    )];
+    crate::waila::apply_open_waila(nbt, lines, bars);
+}
+
 #[mod_api::horizon_part]
 impl BlockEntityPart for MechanicalHammerPart {
     fn block_entity_ticks(&self, _host: &dyn Host, event: &mut BlockEntityTicksEvent<'_>) {
@@ -310,14 +364,35 @@ impl BlockEntityPart for MechanicalHammerPart {
 
         let mode = event.entity.data[DATA_REDSTONE_MODE].clamp(0, 2) as u8;
         let powered = is_redstone_powered(host, event.pos);
+        let input_id = event.entity.items[0].as_ref().map(|s| s.item().id(host));
+        let waila_lines = input_id
+            .as_deref()
+            .map(|id| vec![format!("Crushing: {}", crate::waila::humanize_id(id))])
+            .unwrap_or_default();
         if !redstone_allows(mode, powered) {
+            let cur_p = event.entity.data[DATA_PROGRESS];
+            refresh_machine_waila(
+                &mut event.entity.nbt,
+                energy,
+                max_e,
+                cur_p,
+                MECH_HAMMER_TOTAL_PROGRESS,
+                waila_lines,
+            );
             set_hammer_running(host, event.pos, false);
             return;
         }
 
-        let input_id = event.entity.items[0].as_ref().map(|s| s.item().id(host));
         let Some(in_id) = input_id.as_deref() else {
             event.entity.data[DATA_PROGRESS] = 0;
+            refresh_machine_waila(
+                &mut event.entity.nbt,
+                energy,
+                max_e,
+                0,
+                MECH_HAMMER_TOTAL_PROGRESS,
+                Vec::new(),
+            );
             set_hammer_running(host, event.pos, false);
             return;
         };
@@ -355,6 +430,15 @@ impl BlockEntityPart for MechanicalHammerPart {
         let new_energy = (energy - cost).max(0);
         write_nbt_energy(&mut event.entity.nbt, new_energy);
         event.entity.data[DATA_ENERGY] = new_energy;
+        let cur_p = event.entity.data[DATA_PROGRESS];
+        refresh_machine_waila(
+            &mut event.entity.nbt,
+            new_energy,
+            max_e,
+            cur_p,
+            MECH_HAMMER_TOTAL_PROGRESS,
+            waila_lines,
+        );
         set_hammer_running(host, event.pos, true);
 
         let step = ((MECH_HAMMER_PROGRESS_INTERVAL as f32)
@@ -588,27 +672,63 @@ impl BlockEntityPart for MechanicalSievePart {
 
         let mode = event.entity.data[DATA_REDSTONE_MODE].clamp(0, 2) as u8;
         let powered = is_redstone_powered(host, event.pos);
+        let mesh_id = event.entity.items[1].as_ref().map(|s| s.item().id(host));
+        let input_id = event.entity.items[0].as_ref().map(|s| s.item().id(host));
+        let mut waila_lines = Vec::new();
+        if let Some(mid) = mesh_id.as_deref().filter(|id| is_mesh_id(id)) {
+            waila_lines.push(format!("Mesh: {}", crate::waila::humanize_id(mid)));
+        }
+        if let Some(in_id) = input_id.as_deref() {
+            waila_lines.push(format!("Sieving: {}", crate::waila::humanize_id(in_id)));
+        }
         if !redstone_allows(mode, powered) {
+            let cur_p = event.entity.data[DATA_PROGRESS];
+            refresh_machine_waila(
+                &mut event.entity.nbt,
+                energy,
+                max_e,
+                cur_p,
+                1000,
+                waila_lines,
+            );
             return;
         }
-        let mesh_id = event.entity.items[1].as_ref().map(|s| s.item().id(host));
         let Some(mid) = mesh_id.as_deref().filter(|id| is_mesh_id(id)) else {
             event.entity.data[DATA_PROGRESS] = 0;
+            refresh_machine_waila(&mut event.entity.nbt, energy, max_e, 0, 1000, waila_lines);
             return;
         };
-        let input_id = event.entity.items[0].as_ref().map(|s| s.item().id(host));
         let Some(in_id) = input_id.as_deref().filter(|id| has_sieve_recipes(mid, id, false)) else {
             event.entity.data[DATA_PROGRESS] = 0;
+            refresh_machine_waila(&mut event.entity.nbt, energy, max_e, 0, 1000, waila_lines);
             return;
         };
 
         let cost = cfg.mechanical_sieve_energy_consumption as i32;
         if energy < cost {
+            let cur_p = event.entity.data[DATA_PROGRESS];
+            refresh_machine_waila(
+                &mut event.entity.nbt,
+                energy,
+                max_e,
+                cur_p,
+                1000,
+                waila_lines,
+            );
             return;
         }
         let new_energy = (energy - cost).max(0);
         write_nbt_energy(&mut event.entity.nbt, new_energy);
         event.entity.data[DATA_ENERGY] = new_energy;
+        let cur_p = event.entity.data[DATA_PROGRESS];
+        refresh_machine_waila(
+            &mut event.entity.nbt,
+            new_energy,
+            max_e,
+            cur_p,
+            1000,
+            waila_lines,
+        );
 
         let eff = enchant_level(host, event.entity.items[1].as_ref(), "minecraft:efficiency");
         let fortune = enchant_level(host, event.entity.items[1].as_ref(), "minecraft:fortune");
@@ -830,6 +950,7 @@ impl BlockEntityPart for InfestedLeavesPart {
                 .entity
                 .nbt
                 .insert(NBT_PROGRESS.into(), Tag::Int(i32::from(next_p)));
+            refresh_infested_waila(&mut event.entity.nbt, next_p);
             // Sync smoothly to clients so neighboring leaves visibly whiten as infestation grows.
             if progress == 0 || next_p == INFESTED_MAX_PROGRESS || next_p.is_multiple_of(800) {
                 host.block_entity_sync(pos);
@@ -1020,6 +1141,7 @@ impl EndCakePart {
             if let Some(be) = host.block_entity(level, pos) {
                 let mut nbt = be.data(host).unwrap_or_default();
                 nbt.insert(NBT_BITES.into(), Tag::Int(bites - 1));
+                refresh_end_cake_waila(&mut nbt, bites - 1);
                 let _ = be.replace_data(host, nbt);
                 host.block_entity_sync(pos);
             }
@@ -1055,6 +1177,7 @@ impl EndCakePart {
         if let Some(be) = host.block_entity(level, pos) {
             let mut nbt = be.data(host).unwrap_or_default();
             nbt.insert(NBT_BITES.into(), Tag::Int((bites + 1).min(END_CAKE_MAX_BITES)));
+            refresh_end_cake_waila(&mut nbt, (bites + 1).min(END_CAKE_MAX_BITES));
             let _ = be.replace_data(host, nbt);
             host.block_entity_sync(pos);
         }

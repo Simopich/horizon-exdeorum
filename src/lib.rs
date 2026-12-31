@@ -11,6 +11,7 @@ pub mod machines;
 pub mod recipe_data;
 pub mod rules;
 pub mod sieve;
+pub mod waila;
 #[cfg(test)]
 mod rules_tests;
 

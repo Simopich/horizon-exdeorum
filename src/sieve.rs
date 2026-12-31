@@ -115,6 +115,34 @@ impl SievePart {
         let _ = (host, pos);
     }
 
+    fn refresh_open_waila(nbt: &mut Compound) {
+        let mut lines = Vec::new();
+        let mut bars = Vec::new();
+
+        if let Some(mesh) = Self::nbt_str(nbt, NBT_MESH)
+            && !mesh.is_empty()
+        {
+            lines.push(format!("Mesh: {}", crate::waila::humanize_id(&mesh)));
+        }
+        if let Some(contents) = Self::nbt_str(nbt, NBT_CONTENTS)
+            && !contents.is_empty()
+        {
+            lines.push(format!("Sieving: {}", crate::waila::humanize_id(&contents)));
+        }
+        let progress = Self::nbt_i32(nbt, NBT_PROGRESS).clamp(0, 1000);
+        if progress > 0 {
+            let pct = ((progress * 100) / 1000).clamp(0, 100);
+            bars.push(crate::waila::make_bar(
+                format!("Sifting: {pct}%"),
+                progress,
+                1000,
+                "#4CAF50",
+            ));
+        }
+
+        crate::waila::apply_open_waila(nbt, lines, bars);
+    }
+
     fn mesh_enchant_levels(host: &dyn Host, stack: Option<&ItemStack>) -> (u32, u32) {
         let Some(s) = stack else {
             return (0, 0);
@@ -179,6 +207,7 @@ impl SievePart {
             }
             Self::set_str(&mut nbt, NBT_CONTENTS, None);
             nbt.insert(NBT_PROGRESS.into(), Tag::Int(0));
+            Self::refresh_open_waila(&mut nbt);
             let _ = be.replace_data(host, nbt);
             Self::sync_be(host, pos);
             true
@@ -187,6 +216,7 @@ impl SievePart {
                 NBT_PROGRESS.into(),
                 Tag::Int((next * 1000.0).round() as i32),
             );
+            Self::refresh_open_waila(&mut nbt);
             let _ = be.replace_data(host, nbt);
             Self::sync_be(host, pos);
             true
@@ -232,6 +262,7 @@ impl SievePart {
                 Self::set_str(&mut nbt, NBT_MESH, Some(hid));
                 Self::set_str(&mut nbt, NBT_CONTENTS, None);
                 nbt.insert(NBT_PROGRESS.into(), Tag::Int(0));
+                Self::refresh_open_waila(&mut nbt);
                 let _ = be.replace_data(host, nbt);
                 if !is_creative {
                     Self::set_player_hand(host, player, hand, hs.shrink(1));
@@ -265,6 +296,7 @@ impl SievePart {
             Self::set_str(&mut nbt, NBT_MESH, None);
             Self::set_str(&mut nbt, NBT_CONTENTS, None);
             nbt.insert(NBT_PROGRESS.into(), Tag::Int(0));
+            Self::refresh_open_waila(&mut nbt);
             let _ = be.replace_data(host, nbt);
             if let Some(ms) = stored_mesh {
                 let _ = level.pop_resource(host, pos, ms);
@@ -328,6 +360,7 @@ impl SievePart {
                     }
                     Self::set_str(&mut nnbt, NBT_CONTENTS, Some(hid));
                     nnbt.insert(NBT_PROGRESS.into(), Tag::Int(0));
+                    Self::refresh_open_waila(&mut nnbt);
                     let _ = nbe.replace_data(host, nnbt);
                     Self::sync_be(host, npos);
                     inserted += 1;
