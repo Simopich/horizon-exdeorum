@@ -76,22 +76,21 @@ pub fn fluid_code_to_id(code: u8) -> &'static str {
     }
 }
 
-/// Deterministic xorshift64 RNG (safe on WASM/Android/iOS, zero OS entropy deps).
+/// Deterministic SplitMix64 PRNG (safe on WASM/Android/iOS, zero OS entropy deps).
 #[derive(Debug, Clone)]
 pub struct Rng(u64);
 
 impl Rng {
     pub fn new(seed: u64) -> Self {
-        Self(if seed == 0 { 0x9E37_79B9_7F4A_7C15 } else { seed })
+        Self(seed)
     }
 
     pub fn next_u64(&mut self) -> u64 {
-        let mut x = self.0;
-        x ^= x << 13;
-        x ^= x >> 7;
-        x ^= x << 17;
-        self.0 = x;
-        x
+        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
     }
 
     pub fn next_f32(&mut self) -> f32 {
@@ -104,6 +103,31 @@ impl Rng {
         } else {
             (self.next_u64() % bound as u64) as u32
         }
+    }
+}
+
+/// Rolls string drops from breaking `exdeorum:infested_leaves`.
+///
+/// Below half infestation (`progress < INFESTED_MAX_PROGRESS / 2`), drops `0`.
+/// At or above half infestation:
+/// - Wooden/other crook: 80% chance of `1` string (~32 per 40-leaf tree).
+/// - Bone crook: 80% chance of `1` string + 25% chance of `+1` (~42 per 40-leaf tree).
+/// - Hand/other tool: 50% chance of `1` string (~20 per 40-leaf tree).
+pub fn roll_infested_leaves_string(
+    progress: u16,
+    is_crook: bool,
+    is_bone_crook: bool,
+    rng: &mut Rng,
+) -> u32 {
+    if progress < INFESTED_MAX_PROGRESS / 2 {
+        return 0;
+    }
+    if is_crook {
+        let base = u32::from(rng.next_f32() < 0.80);
+        let bonus = u32::from(is_bone_crook && rng.next_f32() < 0.25);
+        base + bonus
+    } else {
+        u32::from(rng.next_f32() < 0.50)
     }
 }
 
@@ -340,4 +364,63 @@ pub fn barrel_fill_y_top(amount: u16) -> f32 {
 pub fn crucible_fill_y_top(amount: u16, max: u16) -> f32 {
     let frac = (amount.min(max) as f32) / (max.max(1) as f32);
     CRUCIBLE_FLUID_BOTTOM + frac * (CRUCIBLE_FLUID_TOP - CRUCIBLE_FLUID_BOTTOM)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rng_small_seed_well_distributed() {
+        // Small spawn coordinate seed (4615) must not get stuck near 0.0.
+        let sample = Rng::new(4615).next_f32();
+        assert!(
+            sample > 0.05 && sample < 0.95,
+            "expected well-distributed first roll for seed 4615, got {sample}"
+        );
+
+        let mut high = 0usize;
+        let mut low = 0usize;
+        for seed in 0..1000u64 {
+            let v = Rng::new(seed).next_f32();
+            assert!((0.0..1.0).contains(&v));
+            if v >= 0.5 {
+                high += 1;
+            } else {
+                low += 1;
+            }
+        }
+        assert!(
+            high > 400 && low > 400,
+            "expected balanced first rolls across seeds 0..1000, got low={low}, high={high}"
+        );
+    }
+
+    #[test]
+    fn infested_leaves_string_drops_scaled_by_progress() {
+        // Below half progress drops 0 string regardless of tool.
+        for seed in 0..100u64 {
+            let mut rng = Rng::new(seed);
+            assert_eq!(roll_infested_leaves_string(0, true, true, &mut rng), 0);
+            assert_eq!(
+                roll_infested_leaves_string(INFESTED_MAX_PROGRESS / 2 - 1, true, false, &mut rng),
+                0
+            );
+        }
+
+        // Across 1000 fully infested leaves, averages stay realistic (~0.8 crook, ~1.05 bone, ~0.5 hand).
+        let n = 1000u64;
+        let hand: u32 = (0..n)
+            .map(|s| roll_infested_leaves_string(INFESTED_MAX_PROGRESS, false, false, &mut Rng::new(s)))
+            .sum();
+        let crook: u32 = (0..n)
+            .map(|s| roll_infested_leaves_string(INFESTED_MAX_PROGRESS, true, false, &mut Rng::new(s)))
+            .sum();
+        let bone: u32 = (0..n)
+            .map(|s| roll_infested_leaves_string(INFESTED_MAX_PROGRESS, true, true, &mut Rng::new(s)))
+            .sum();
+        assert!((400..=600).contains(&hand), "hand={hand}");
+        assert!((700..=900).contains(&crook), "crook={crook}");
+        assert!((920..=1180).contains(&bone), "bone={bone}");
+    }
 }

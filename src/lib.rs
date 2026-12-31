@@ -39,7 +39,8 @@ use crate::config::{DEFAULT_CONFIG_TOML, GameplayConfig};
 use crate::crucible::CruciblePart;
 use crate::machines::{EndCakePart, InfestedLeavesPart, MechanicalHammerPart, MechanicalSievePart};
 use crate::rules::{
-    Rng, find_compressed_hammer_recipe, find_crook_drops, find_hammer_recipe, roll_amount,
+    INFESTED_MAX_PROGRESS, Rng, find_compressed_hammer_recipe, find_crook_drops,
+    find_hammer_recipe, roll_amount, roll_infested_leaves_string,
 };
 use crate::sieve::{NBT_MESH, SievePart};
 
@@ -396,16 +397,23 @@ impl Hooks for ExDeorum {
                     ^ (event.pos.y as u64).wrapping_mul(17)
                     ^ (event.pos.z as u64).wrapping_mul(997),
             );
+            let progress = event
+                .block_entity
+                .and_then(|be| level.block_entity_data(be))
+                .or_else(|| level.block_entity_data_at([event.pos.x, event.pos.y, event.pos.z]))
+                .and_then(|nbt| match nbt.get(&"ex_progress".into()) {
+                    Some(Tag::Int(n)) => Some((*n).max(0) as u16),
+                    _ => None,
+                })
+                .unwrap_or(INFESTED_MAX_PROGRESS);
             let is_crook = tool_id.is_some_and(is_crook_id);
-            let count = if is_crook {
-                2 + rng.next_range_u32(3)
-            } else {
-                1 + rng.next_range_u32(2)
-            };
-            if let Some(sk) = lookup_cached_item_key("minecraft:string")
+            let is_bone_crook = tool_id == Some("exdeorum:bone_crook");
+            let count = roll_infested_leaves_string(progress, is_crook, is_bone_crook, &mut rng);
+            event.drops.clear();
+            if count > 0
+                && let Some(sk) = lookup_cached_item_key("minecraft:string")
                 && let Some(stack) = ItemStack::new(sk, count)
             {
-                event.drops.clear();
                 event
                     .drops
                     .push(ItemDrop::new(stack, drop_pos, [0.0, 0.2, 0.0], 10));

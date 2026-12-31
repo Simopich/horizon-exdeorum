@@ -4,7 +4,7 @@
 # best-effort static-linked iOS (ARM64/Metal).
 id = "exdeorum"
 name = "Ex Deorum"
-version = "0.2.4"
+version = "0.2.5"
 description = "Full sandboxed WebAssembly Rust/Horizon port of Ex Deorum 5.1 (GPL-3.0-only): 81 blocks, 153 items, 146 crafting recipes, sieves & compressed sieves (694 drops each), wooden/stone barrels with composting/fluid mixing/witch water transformation, water & lava crucibles with heat sources, hammers, crooks, silkworms & infested leaves, watering cans, end cake, mechanical sieve & mechanical hammer with GUIs, and Z-fight-free 3D renderers."
 authors = ["thedarkcolour", "Simopich"]
 license = "GPL-3.0-only"
@@ -19,5 +19,5 @@ license = "GPL-3.0-only"
 url = "https://github.com/thedarkcolour/ExDeorum"
 
 [wasm]
-sha512 = "0d253401ccb0603c13ce7fc1baed9c8655d442a2d05070d4f9b284fca56d807ced0d13208ae0ab196cc7ef7cae989df5d9bc028a328eaec8372c60e2db24f6c4"
+sha512 = "31108b35b147912dbf22504390221ef331c3b5086c8c8e8bf98ec543d2b477c792ffcadb58a9a1b850587f647d15a6e3661ae509602d70fda71c2e06c28a9da0"
 toolchain = "1.99.1 58cf8f9c35b355199727627d07ae34a4e2846d67"
