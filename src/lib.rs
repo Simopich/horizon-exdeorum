@@ -22,11 +22,11 @@ use mod_api::{
     ActiveEffect, Block, BlockDropsEvent, BlockShapes, BlockStateProperty, BlockUpdateFlags,
     BlocksEvent, Compound,
     Config, ConfigKind, ConfigLoadingEvent, ConfigReloadingEvent, EntityTickListenedEvent,
-    EntityTickPostEvent, Flow, FluidModel, Hooks, HostSide, Identifier, InteractionResult, Item,
-    ItemDrop, ItemKey, ItemStack, ItemsEvent, LevelHost, ModContainer, ModEnergyBuffer,
-    ModFluidTanks, PlayerBreakSpeedEvent, PlayerDestroyedBlockEvent, RegisterConfigsEvent,
-    RegisterFluidModelsEvent, Registrar, RegistrationContext, ServerHost, SoundSource, Tag,
-    UseItemOnBlockEvent,
+    EntityTickPostEvent, Flow, FluidModel, Hand, Hooks, HostSide, Identifier, InteractionResult, Item,
+    ItemDrop, ItemKey, ItemStack, ItemsEvent, LevelHost, LevelRef, ModContainer, ModEnergyBuffer,
+    ModFluidTanks, PlayerBreakSpeedEvent, PlayerDestroyedBlockEvent, PlayerRef,
+    RegisterConfigsEvent, RegisterFluidModelsEvent, Registrar, RegistrationContext,
+    RightClickItemEvent, ServerHost, SoundSource, Tag, UseItemOnBlockEvent,
 };
 
 use crate::barrel::BarrelPart;
@@ -86,6 +86,189 @@ const SIEVE_SHAPE: &[[f64; 6]] = &[
 ];
 const BARREL_SHAPE: [f64; 6] = [0.0625, 0.0, 0.0625, 0.9375, 1.0, 0.9375];
 const END_CAKE_SHAPE: [f64; 6] = [0.0625, 0.0, 0.0625, 0.9375, 0.5, 0.9375];
+
+/// Result of attempting to scoop a world fluid source block with an empty bucket.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FluidPickup {
+    pub filled_item: &'static str,
+    pub sound: &'static str,
+}
+
+/// Pure mapping for picking up a world fluid source block with an empty bucket.
+///
+/// `fluid_level` is the block's `level` state property (`None` when absent, `Some("0")` for source).
+pub fn match_fluid_pickup(
+    held_item: &str,
+    target_block: &str,
+    fluid_level: Option<&str>,
+) -> Option<FluidPickup> {
+    if !matches!(fluid_level, None | Some("0")) {
+        return None;
+    }
+    match (held_item, target_block) {
+        ("exdeorum:porcelain_bucket", "minecraft:water") => Some(FluidPickup {
+            filled_item: "exdeorum:porcelain_water_bucket",
+            sound: "minecraft:item.bucket.fill",
+        }),
+        ("exdeorum:porcelain_bucket", "minecraft:lava") => Some(FluidPickup {
+            filled_item: "exdeorum:porcelain_lava_bucket",
+            sound: "minecraft:item.bucket.fill_lava",
+        }),
+        ("exdeorum:porcelain_bucket", "exdeorum:witch_water") => Some(FluidPickup {
+            filled_item: "exdeorum:porcelain_witch_water_bucket",
+            sound: "minecraft:item.bucket.fill",
+        }),
+        ("minecraft:bucket", "exdeorum:witch_water") => Some(FluidPickup {
+            filled_item: "exdeorum:witch_water_bucket",
+            sound: "minecraft:item.bucket.fill",
+        }),
+        _ => None,
+    }
+}
+
+/// Compute normalized world look direction from entity `[yaw_deg, pitch_deg]`.
+pub fn look_direction(yaw_deg: f32, pitch_deg: f32) -> [f64; 3] {
+    let yaw = (yaw_deg as f64).to_radians();
+    let pitch = (pitch_deg as f64).to_radians();
+    let cp = pitch.cos();
+    [-yaw.sin() * cp, -pitch.sin(), yaw.cos() * cp]
+}
+
+fn is_fluid_source_block(sh: &dyn ServerHost, level: LevelRef, pos: [i32; 3], bid: &str) -> bool {
+    let Some(state) = level.block_state(sh, pos) else {
+        return false;
+    };
+    if let Some(src_state) = sh.block_state_id(&format!("{bid}[level=0]")) {
+        return state == src_state;
+    }
+    // Fallback when a fluid block declares no `level` property: accept its default state.
+    if let Some(bk) = sh.block_key(bid)
+        && let Some(def_state) = sh.block_state_default(bk)
+    {
+        return state == def_state;
+    }
+    false
+}
+
+fn set_held_stack(sh: &mut dyn ServerHost, player: PlayerRef, hand: Hand, stack: Option<ItemStack>) {
+    match hand {
+        Hand::Main => {
+            if let Some(slot) = player.selected_slot(sh) {
+                let _ = player.set_inventory_slot(sh, slot as u32, stack);
+            }
+        }
+        Hand::Off => {
+            if let Some(living) = sh.living(player.entity()) {
+                let _ = living.set_hand_item(sh, Hand::Off, stack);
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn try_pickup_world_fluid(
+    sh: &mut dyn ServerHost,
+    level: LevelRef,
+    player: PlayerRef,
+    hand: Hand,
+    held: &ItemStack,
+    hid: &str,
+    pos: [i32; 3],
+    target_block: &str,
+) -> bool {
+    let is_source = is_fluid_source_block(sh, level, pos, target_block);
+    let fluid_level = if is_source { Some("0") } else { Some("1") };
+    let Some(pickup) = match_fluid_pickup(hid, target_block, fluid_level) else {
+        return false;
+    };
+    let Some(air_key) = sh.block_key("minecraft:air") else {
+        return false;
+    };
+    let Some(air_state) = sh.block_state_default(air_key) else {
+        return false;
+    };
+    let Some(filled_key) = host_item_key(sh, pickup.filled_item) else {
+        return false;
+    };
+    let Some(filled_stack) = ItemStack::new(filled_key, 1) else {
+        return false;
+    };
+
+    let _ = level.set_block(sh, pos, air_state, BlockUpdateFlags::CLIENTS);
+    if player.game_mode(sh) != Some(mod_api::GameMode::Creative) {
+        if held.count() <= 1 {
+            set_held_stack(sh, player, hand, Some(filled_stack));
+        } else {
+            set_held_stack(sh, player, hand, held.clone().shrink(1));
+            if player.give_stack(sh, filled_stack.clone()).is_err() {
+                let _ = level.pop_resource(sh, pos, filled_stack);
+            }
+        }
+    }
+    let at = [pos[0] as f64 + 0.5, pos[1] as f64 + 0.5, pos[2] as f64 + 0.5];
+    level.play_sound(sh, pickup.sound, at, SoundSource::Blocks, 1.0, 1.0);
+    true
+}
+
+fn raycast_fluid_source(
+    sh: &dyn ServerHost,
+    level: LevelRef,
+    player: PlayerRef,
+    hid: &str,
+) -> Option<([i32; 3], String)> {
+    let entity = player.entity();
+    let pos = entity.position(sh)?;
+    let rot = entity.rotation(sh)?;
+    let eye_h = if entity.is_crouching(sh).unwrap_or(false)
+        || entity.is_shift_key_down(sh).unwrap_or(false)
+    {
+        1.27
+    } else {
+        1.62
+    };
+    let origin = [pos[0], pos[1] + eye_h, pos[2]];
+    let dir = look_direction(rot[0], rot[1]);
+
+    let max_dist = 5.0_f64;
+    let step = 0.15_f64;
+    let mut dist = 0.0_f64;
+    let mut last_pos: Option<[i32; 3]> = None;
+
+    while dist <= max_dist {
+        let p = [
+            (origin[0] + dir[0] * dist).floor() as i32,
+            (origin[1] + dir[1] * dist).floor() as i32,
+            (origin[2] + dir[2] * dist).floor() as i32,
+        ];
+        if last_pos != Some(p) {
+            last_pos = Some(p);
+            if let Some(blk) = level.block(sh, p) {
+                let bid = blk.id(sh);
+                if matches!(
+                    bid.as_str(),
+                    "minecraft:air" | "minecraft:cave_air" | "minecraft:void_air"
+                ) {
+                    // continue marching
+                } else if matches!(
+                    bid.as_str(),
+                    "minecraft:water" | "minecraft:lava" | "exdeorum:witch_water"
+                ) {
+                    if is_fluid_source_block(sh, level, p, &bid)
+                        && match_fluid_pickup(hid, &bid, Some("0")).is_some()
+                    {
+                        return Some((p, bid));
+                    }
+                    // Flowing or non-matching fluid: keep marching toward a source block.
+                } else {
+                    // Solid block blocks line of sight.
+                    return None;
+                }
+            }
+        }
+        dist += step;
+    }
+    None
+}
 
 #[derive(Default)]
 pub struct ExDeorum;
@@ -590,31 +773,7 @@ impl Hooks for ExDeorum {
                 return Flow::Cancel;
             }
         }
-        if (hid == "minecraft:bucket" || hid == "exdeorum:porcelain_bucket")
-            && bid == "exdeorum:witch_water"
-            && let Some(air_key) = sh.block_key("minecraft:air")
-            && let Some(air_state) = sh.block_state_default(air_key)
-        {
-            let filled = if hid == "minecraft:bucket" {
-                "exdeorum:witch_water_bucket"
-            } else {
-                "exdeorum:porcelain_witch_water_bucket"
-            };
-            let _ = level.set_block(sh, pos, air_state, BlockUpdateFlags::CLIENTS);
-            if player.game_mode(sh) != Some(mod_api::GameMode::Creative)
-                && let Some(slot) = player.selected_slot(sh)
-                && let Some(fk) = host_item_key(sh, filled)
-            {
-                let _ = player.set_inventory_slot(sh, slot as u32, ItemStack::new(fk, 1));
-            }
-            level.play_sound(
-                sh,
-                "minecraft:item.bucket.fill",
-                at,
-                SoundSource::Blocks,
-                1.0,
-                1.0,
-            );
+        if try_pickup_world_fluid(sh, level, player, event.click.hand, &held, &hid, pos, &bid) {
             *event.cancellation_result = InteractionResult::Success;
             return Flow::Cancel;
         }
@@ -757,6 +916,31 @@ impl Hooks for ExDeorum {
             return Flow::Cancel;
         }
 
+        Flow::Continue
+    }
+
+    fn right_click_item(&self, host: HostSide<'_>, event: &mut RightClickItemEvent<'_>) -> Flow {
+        let HostSide::Server(sh) = host else {
+            return Flow::Continue;
+        };
+        let held = event.click.stack.clone();
+        let hid = held.item().id(sh);
+        if hid != "exdeorum:porcelain_bucket" && hid != "minecraft:bucket" {
+            return Flow::Continue;
+        }
+        let Some(player) = sh.player(event.click.player) else {
+            return Flow::Continue;
+        };
+        let Some(level) = player.level(sh) else {
+            return Flow::Continue;
+        };
+        let Some((pos, bid)) = raycast_fluid_source(sh, level, player, &hid) else {
+            return Flow::Continue;
+        };
+        if try_pickup_world_fluid(sh, level, player, event.click.hand, &held, &hid, pos, &bid) {
+            *event.cancellation_result = InteractionResult::Success;
+            return Flow::Cancel;
+        }
         Flow::Continue
     }
 

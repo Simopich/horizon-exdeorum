@@ -128,3 +128,81 @@ fn config_parsing_and_bounds_clamping() {
     assert_eq!(bad.barrel_progress_step, 0.0);
     assert_eq!(bad.sieve_interval, 200);
 }
+
+#[test]
+fn fluid_pickup_mapping_and_look_direction() {
+    use crate::{FluidPickup, look_direction, match_fluid_pickup};
+
+    // Porcelain bucket picks up water, lava, and witch water source blocks.
+    assert_eq!(
+        match_fluid_pickup("exdeorum:porcelain_bucket", "minecraft:water", None),
+        Some(FluidPickup {
+            filled_item: "exdeorum:porcelain_water_bucket",
+            sound: "minecraft:item.bucket.fill",
+        })
+    );
+    assert_eq!(
+        match_fluid_pickup("exdeorum:porcelain_bucket", "minecraft:water", Some("0")),
+        Some(FluidPickup {
+            filled_item: "exdeorum:porcelain_water_bucket",
+            sound: "minecraft:item.bucket.fill",
+        })
+    );
+    assert_eq!(
+        match_fluid_pickup("exdeorum:porcelain_bucket", "minecraft:lava", Some("0")),
+        Some(FluidPickup {
+            filled_item: "exdeorum:porcelain_lava_bucket",
+            sound: "minecraft:item.bucket.fill_lava",
+        })
+    );
+    assert_eq!(
+        match_fluid_pickup("exdeorum:porcelain_bucket", "exdeorum:witch_water", None),
+        Some(FluidPickup {
+            filled_item: "exdeorum:porcelain_witch_water_bucket",
+            sound: "minecraft:item.bucket.fill",
+        })
+    );
+
+    // Vanilla bucket picks up witch water source blocks (water/lava left to vanilla).
+    assert_eq!(
+        match_fluid_pickup("minecraft:bucket", "exdeorum:witch_water", Some("0")),
+        Some(FluidPickup {
+            filled_item: "exdeorum:witch_water_bucket",
+            sound: "minecraft:item.bucket.fill",
+        })
+    );
+    assert_eq!(match_fluid_pickup("minecraft:bucket", "minecraft:water", Some("0")), None);
+    assert_eq!(match_fluid_pickup("minecraft:bucket", "minecraft:lava", Some("0")), None);
+
+    // Flowing fluids (level != "0") must be rejected.
+    for lvl in ["1", "2", "7", "8", "15"] {
+        assert_eq!(
+            match_fluid_pickup("exdeorum:porcelain_bucket", "minecraft:water", Some(lvl)),
+            None
+        );
+        assert_eq!(
+            match_fluid_pickup("exdeorum:porcelain_bucket", "minecraft:lava", Some(lvl)),
+            None
+        );
+        assert_eq!(
+            match_fluid_pickup("exdeorum:porcelain_bucket", "exdeorum:witch_water", Some(lvl)),
+            None
+        );
+        assert_eq!(
+            match_fluid_pickup("minecraft:bucket", "exdeorum:witch_water", Some(lvl)),
+            None
+        );
+    }
+
+    // Non-bucket items and non-fluid blocks are rejected.
+    assert_eq!(match_fluid_pickup("minecraft:stick", "minecraft:water", Some("0")), None);
+    assert_eq!(match_fluid_pickup("exdeorum:porcelain_bucket", "minecraft:stone", None), None);
+
+    // Look direction matches Minecraft yaw/pitch conventions.
+    let south = look_direction(0.0, 0.0);
+    assert!((south[0]).abs() < 1e-6 && (south[1]).abs() < 1e-6 && (south[2] - 1.0).abs() < 1e-6);
+    let west = look_direction(90.0, 0.0);
+    assert!((west[0] + 1.0).abs() < 1e-6 && (west[1]).abs() < 1e-6 && (west[2]).abs() < 1e-6);
+    let down = look_direction(0.0, 90.0);
+    assert!((down[0]).abs() < 1e-6 && (down[1] + 1.0).abs() < 1e-6 && (down[2]).abs() < 1e-6);
+}
